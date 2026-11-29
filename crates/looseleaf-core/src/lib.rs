@@ -50,6 +50,15 @@ pub const OKF_VERSION: &str = "0.3";
 /// profile.
 pub const PROFILE_NAME: &str = "looseleaf";
 
+/// The separator characters a name or path printed as a line cannot
+/// carry, the line breaks and the Unicode line and paragraph
+/// separators. The re-verification queue refuses paths carrying them
+/// and the OSI import refuses names carrying them, and the set stands
+/// in one place so the two refusals cannot drift apart.
+pub(crate) const SEPARATOR_CHARS: [char; 7] = [
+    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+];
+
 #[cfg(test)]
 mod tests {
     use super::OKF_VERSION;
