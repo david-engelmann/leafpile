@@ -318,3 +318,137 @@ fn check_doubles_a_literal_separator_escape() {
         "WARN FM_STATUS curated/plain-name.md: the concept names a superseded_by replacement but its status is not deprecated\nERROR FM_SUPERSEDED_BY curated/plain-name.md: superseded_by names curated/no\\\\u2028such.md, which does not resolve to curated/no\\\\u2028such.md in the bundle\nchecked 23 files, 1 errors, 1 warnings\n"
     );
 }
+
+const OSI_DOC: &str = "\
+version: 0.3.0.dev0
+name: sales_model
+datasets:
+  - name: orders
+    source: warehouse.orders
+    fields:
+      - name: order_id
+        expression:
+          sql: order_id
+";
+
+fn osi_document(name: &str, text: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "looseleaf-cli-osi-{name}-{}.yaml",
+        std::process::id()
+    ));
+    fs::write(&path, text).expect("write the OSI document");
+    path
+}
+
+#[test]
+fn import_osi_prints_its_pinned_lines() {
+    let dir = fixture_copy("import-osi");
+    let document = osi_document("sales", OSI_DOC);
+    let document_arg = document.to_str().expect("the document path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T10:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model imported, sales_model into curated/sales-model.md\n"
+    );
+    assert!(
+        dir.join("curated/sales-model.osi.yaml").exists(),
+        "the stored copy stands beside the concept"
+    );
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T11:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model already imported, sales_model in curated/sales-model.md\n"
+    );
+    // A changed document re-imports, and a verification stamped in
+    // between is named as dropped on the re-import line.
+    let outcome = run(
+        &dir,
+        &[
+            "stamp-verified",
+            "--path",
+            "curated/sales-model.md",
+            "--by",
+            "process:looseleaf-synthesis",
+            "--at",
+            "2026-11-29T11:30:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    let changed = osi_document(
+        "sales-changed",
+        &OSI_DOC.replace("warehouse.orders", "warehouse.orders_v2"),
+    );
+    let changed_arg = changed.to_str().expect("the document path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            changed_arg,
+            "--at",
+            "2026-11-29T12:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model re-imported, sales_model into curated/sales-model.md, dropped verified\n"
+    );
+    let _ = fs::remove_file(&document);
+    let _ = fs::remove_file(&changed);
+}
+
+#[test]
+fn import_osi_refusals_exit_one_and_usage_errors_exit_two() {
+    let dir = fixture_copy("import-osi-refusal");
+    let document = osi_document("bad-version", &OSI_DOC.replace("0.3.0.dev0", "9.9.9"));
+    let document_arg = document.to_str().expect("the document path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T10:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 1, "stdout: {}", outcome.stdout);
+    assert!(
+        outcome
+            .stderr
+            .contains("could not import the model, the document declares OSI version 9.9.9"),
+        "stderr: {}",
+        outcome.stderr
+    );
+    let outcome = run(&dir, &["import-osi", "--document", document_arg]);
+    assert_eq!(outcome.code, 2, "stderr: {}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .contains("usage: looseleaf import-osi <bundle> --document <path> --at <timestamp>"),
+        "stderr: {}",
+        outcome.stderr
+    );
+    let _ = fs::remove_file(&document);
+}

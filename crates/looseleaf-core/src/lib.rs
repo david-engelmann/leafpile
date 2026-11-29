@@ -17,7 +17,9 @@
 //! pass paperwork lives here too, the frontmatter stamps, the
 //! Synthesis report concept each run is audited against, the
 //! re-verification queue a pass hands on, and the deprecation of
-//! a concept in favour of its replacement. It
+//! a concept in favour of its replacement. The import of OSI
+//! semantic models as curated concepts lives here too, a tool act
+//! in the family of the registry and index writers. It
 //! never calls a model. The judgment half of looseleaf, the synthesis
 //! pass that decides what to promote and what to supersede, ships as
 //! a written contract that a host agent executes. See DECISIONS.md in
@@ -29,6 +31,7 @@ pub mod claim;
 pub mod frontmatter;
 pub mod indexes;
 pub mod logs;
+pub mod osi;
 pub mod pass;
 pub mod registry;
 pub mod report;
