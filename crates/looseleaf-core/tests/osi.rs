@@ -515,23 +515,34 @@ fn occupancy_refusals_protect_what_stands() {
     let dir = copy("occupancy-human");
     let human = "---\ntype: Curated Memory\ntitle: \"Sales model\"\ndescription: \"Written by hand.\"\ngenerated: { by: \"person:ada\", at: \"2026-11-01T00:00:00Z\" }\nsources:\n  - id: notes\n    resource: daily/2026-11-01.md\n    title: Notes\n---\n\n# Sales model\n";
     fs::write(dir.join("curated/sales-model.md"), human).expect("plant the human concept");
+    let before = bundle_files(&dir);
     let error = import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect_err("the import refuses");
     assert!(error.to_string().contains("did not write"), "got: {error}");
     assert_eq!(read(&dir, "curated/sales-model.md"), human);
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
 
     // An import of a different model deriving the same path.
     let dir = copy("occupancy-other-model");
     let first = DOC_MINI.replace("mini_model", "Sales");
     import_osi(&dir, &first, ORIGIN, AT_ONE).expect("the first import lands");
+    let standing = read(&dir, "curated/sales.md");
+    let before = bundle_files(&dir);
     let second = DOC_MINI.replace("mini_model", "Sales!");
     let error = import_osi(&dir, &second, ORIGIN, AT_ONE).expect_err("the import refuses");
     assert!(
         error.to_string().contains("import of the model Sales"),
         "got: {error}"
     );
+    assert_eq!(
+        read(&dir, "curated/sales.md"),
+        standing,
+        "the standing import stands untouched"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
 
     // A reserved derivation and an empty derivation.
     let dir = copy("occupancy-reserved");
+    let before = bundle_files(&dir);
     let error = import_osi(
         &dir,
         &DOC_MINI.replace("mini_model", "Index"),
@@ -546,6 +557,7 @@ fn occupancy_refusals_protect_what_stands() {
         error.to_string().contains("derives no path"),
         "got: {error}"
     );
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
 }
 
 #[test]
@@ -759,4 +771,273 @@ fn hostile_documents_author_nothing_in_the_bundle() {
     assert!(report.passed());
     let registry_after = render_registry(&read_bundle(&dir), AT_ONE);
     assert_eq!(registry_before, registry_after, "the registry did not move");
+}
+
+#[test]
+fn a_source_carrying_a_separator_is_refused() {
+    // The dataset source renders inside an authored line, so it
+    // passes the same separator check as every other name-like
+    // string; a block scalar source can carry a real line break.
+    let document = "\
+version: 0.3.0.dev0
+name: source_model
+datasets:
+  - name: only
+    source: |
+      db.only
+      a forged second line
+    fields:
+      - name: id
+        expression:
+          sql: id
+";
+    let dir = copy("source-separator");
+    let before = bundle_files(&dir);
+    let error = import_osi(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("separator character"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn an_empty_sql_form_is_no_form() {
+    let empty_only = DOC_MINI.replace("sql: id", "sql: \"\"");
+    let dir = copy("empty-sql");
+    let before = bundle_files(&dir);
+    let error = import_osi(&dir, &empty_only, ORIGIN, AT_ONE).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("neither a sql form"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+
+    let beside_dialect = DOC_MINI.replace(
+        "        expression:\n          sql: id\n",
+        "        expression:\n          sql: \"\"\n          dialects:\n            - dialect: ANSI_SQL\n              expression: id\n",
+    );
+    let dir = copy("empty-sql-dialect");
+    import_osi(&dir, &beside_dialect, ORIGIN, AT_ONE).expect("the import lands");
+    let concept = read(&dir, "curated/mini-model.md");
+    assert!(concept.contains("- Expression (dialect ANSI_SQL): `id`"));
+    assert!(
+        !concept.contains("Expression (sql)"),
+        "the empty sql renders no sql line, got:\n{concept}"
+    );
+}
+
+#[test]
+fn relationship_columns_are_checked_under_the_current_shape() {
+    let undeclared = format!(
+        "{DOC_MINI}relationships:\n  - name: rel\n    from: only\n    to: only\n    from_columns: [missing]\n    to_columns: [id]\n"
+    );
+    let dir = copy("columns-undeclared");
+    let before = bundle_files(&dir);
+    let error = import_osi(&dir, &undeclared, ORIGIN, AT_ONE).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("does not declare"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+
+    let unequal = format!(
+        "{DOC_MINI}relationships:\n  - name: rel\n    from: only\n    to: only\n    from_columns: [id]\n    to_columns: [id, id]\n"
+    );
+    let dir = copy("columns-unequal");
+    let before = bundle_files(&dir);
+    let error = import_osi(&dir, &unequal, ORIGIN, AT_ONE).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("same number of columns"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn the_released_shape_names_columns_not_fields() {
+    // The released spec text's own worked-example shape, keys
+    // naming source columns over an empty fields list. No
+    // membership check can run, because the columns the keys name
+    // are not fields the document declares.
+    let worked = "\
+semantic_model:
+  - name: worked_model
+    datasets:
+      - name: orders
+        source: db.orders
+        primary_key: [order_id]
+        unique_keys:
+          - [order_id]
+          - [order_number]
+        fields: []
+";
+    let dir = copy("released-worked");
+    let outcomes = import_osi(&dir, worked, ORIGIN, AT_ONE).expect("the import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
+    assert!(check_bundle(&dir).passed());
+
+    // Column parity binds in the released shape too, because it
+    // turns on the relationship alone, not on name resolution.
+    let unequal = "\
+semantic_model:
+  - name: parity_model
+    datasets:
+      - name: only
+        source: db.only
+    relationships:
+      - name: rel
+        from: only
+        to: only
+        from_columns: [a]
+        to_columns: [a, b]
+";
+    let dir = copy("released-parity");
+    let before = bundle_files(&dir);
+    let error = import_osi(&dir, unequal, ORIGIN, AT_ONE).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("same number of columns"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn the_current_shape_resolves_names_without_case() {
+    let key_case = DOC_MINI.replace(
+        "    source: db.only\n",
+        "    source: db.only\n    primary_key: [ID]\n",
+    );
+    let dir = copy("case-key");
+    let outcomes = import_osi(&dir, &key_case, ORIGIN, AT_ONE).expect("the import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
+
+    let field_case = DOC_MINI.replace(
+        "      - name: id\n        expression:\n          sql: id\n",
+        "      - name: id\n        expression:\n          sql: id\n      - name: ID\n        expression:\n          sql: ID\n",
+    );
+    let dir = copy("case-fields");
+    let before = bundle_files(&dir);
+    let error = import_osi(&dir, &field_case, ORIGIN, AT_ONE).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("two fields named"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+
+    let endpoint_case = format!(
+        "{DOC_MINI}relationships:\n  - name: rel\n    from: ONLY\n    to: only\n    from_columns: [id]\n    to_columns: [id]\n"
+    );
+    let dir = copy("case-endpoint");
+    let outcomes = import_osi(&dir, &endpoint_case, ORIGIN, AT_ONE).expect("the import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
+
+    // The released shape runs no key membership check at all, so
+    // a key differing in case from the field still names its
+    // source column and imports.
+    let released_case = "\
+semantic_model:
+  - name: case_model
+    datasets:
+      - name: only
+        source: db.only
+        primary_key: [ID]
+        fields:
+          - name: id
+            expression:
+              dialects:
+                - dialect: ANSI_SQL
+                  expression: id
+";
+    let dir = copy("case-released");
+    let outcomes = import_osi(&dir, released_case, ORIGIN, AT_ONE).expect("the import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
+}
+
+#[test]
+fn reimporting_the_same_document_refuses_a_deprecation() {
+    let dir = copy("reimport-same-deprecated");
+    import_osi(&dir, DOC_MINI, ORIGIN, AT_ONE).expect("the import lands");
+    deprecate_concept(
+        &dir,
+        "curated/mini-model.md",
+        "curated/standing-facts.md",
+        AT_ONE,
+    )
+    .expect("the deprecation lands");
+    let error = import_osi(&dir, DOC_MINI, ORIGIN, AT_TWO).expect_err("the re-import refuses");
+    assert!(
+        error.to_string().contains("reverses no deprecation"),
+        "got: {error}"
+    );
+}
+
+#[test]
+fn a_stored_copy_ahead_of_its_concept_is_refused_not_certified() {
+    let dir = copy("diverged-copy");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    let concept_before = read(&dir, "curated/sales-model.md");
+    let changed = DOC_030.replace("Sales reporting model", "Sales reporting model, revised");
+    // Simulate the interrupted write: the changed document's
+    // bytes stand as the stored copy while the concept still
+    // renders the old document.
+    fs::write(dir.join("curated/sales-model.osi.yaml"), &changed).expect("plant the diverged copy");
+    let error = import_osi(&dir, &changed, ORIGIN, AT_TWO)
+        .expect_err("the import refuses the diverged state");
+    assert!(
+        error.to_string().contains("reconcile the edits by hand"),
+        "got: {error}"
+    );
+    assert_eq!(
+        read(&dir, "curated/sales-model.md"),
+        concept_before,
+        "the standing concept was not rewritten"
+    );
+}
+
+#[test]
+fn an_import_from_a_different_stored_copy_is_refused() {
+    let dir = copy("occupancy-other-copy");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    let rel = "curated/sales-model.md";
+    let text = read(&dir, rel);
+    let redirected = text.replace(
+        "resource: curated/sales-model.osi.yaml",
+        "resource: curated/other-copy.osi.yaml",
+    );
+    assert_ne!(redirected, text, "the plant changed the sources entry");
+    fs::write(dir.join(rel), &redirected).expect("plant the redirected sources");
+    let before = bundle_files(&dir);
+    let error = import_osi(&dir, DOC_030, ORIGIN, AT_TWO).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("different stored copy"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn an_occupancy_refusal_on_a_later_model_writes_nothing_at_all() {
+    let dir = copy("occupancy-late");
+    let human = "---\ntype: Curated Memory\ntitle: \"Beta model\"\ndescription: \"Written by hand.\"\ngenerated: { by: \"person:ada\", at: \"2026-11-01T00:00:00Z\" }\nsources:\n  - id: notes\n    resource: daily/2026-11-01.md\n    title: Notes\n---\n\n# Beta model\n";
+    fs::write(dir.join("curated/beta-model.md"), human).expect("plant the human concept");
+    let document = "\
+semantic_model:
+  - name: alpha_model
+    datasets:
+      - name: only
+        source: db.only
+  - name: beta_model
+    datasets:
+      - name: only
+        source: db.only
+";
+    let before = bundle_files(&dir);
+    let error = import_osi(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+    assert!(error.to_string().contains("did not write"), "got: {error}");
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    assert!(
+        !dir.join("curated/alpha-model.md").exists(),
+        "the valid first model was not written"
+    );
 }

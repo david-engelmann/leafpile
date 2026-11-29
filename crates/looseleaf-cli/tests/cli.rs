@@ -419,6 +419,57 @@ fn import_osi_prints_its_pinned_lines() {
 }
 
 #[test]
+fn import_osi_names_a_dropped_stale_after() {
+    let dir = fixture_copy("import-osi-stale");
+    let document = osi_document("stale-sales", OSI_DOC);
+    let document_arg = document.to_str().expect("the document path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T10:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    // Plant a stale_after date on the standing concept, a
+    // frontmatter-only edit the re-import must drop and name.
+    let concept_path = dir.join("curated/sales-model.md");
+    let concept = fs::read_to_string(&concept_path).expect("read the concept");
+    let close = concept.find("\n---\n").expect("the frontmatter closes");
+    let edited = format!(
+        "{}\nstale_after: 2026-12-01{}",
+        &concept[..close],
+        &concept[close..]
+    );
+    fs::write(&concept_path, edited).expect("plant the stale_after date");
+    let changed = osi_document(
+        "stale-sales-changed",
+        &OSI_DOC.replace("warehouse.orders", "warehouse.orders_v2"),
+    );
+    let changed_arg = changed.to_str().expect("the document path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            changed_arg,
+            "--at",
+            "2026-11-29T12:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model re-imported, sales_model into curated/sales-model.md, dropped stale_after\n"
+    );
+    let _ = fs::remove_file(&document);
+    let _ = fs::remove_file(&changed);
+}
+
+#[test]
 fn import_osi_refusals_exit_one_and_usage_errors_exit_two() {
     let dir = fixture_copy("import-osi-refusal");
     let document = osi_document("bad-version", &OSI_DOC.replace("0.3.0.dev0", "9.9.9"));

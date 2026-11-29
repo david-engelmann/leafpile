@@ -34,12 +34,12 @@
 
 use std::path::Path;
 
-use crate::PROFILE_NAME;
 use crate::frontmatter::{Frontmatter, Value, parse_document};
 use crate::indexes::frontmatter_span;
 use crate::registry::escape_quoted;
 use crate::stamps::stamp_parts;
 use crate::write::{invalid_input, render_scalar, write_via_temp};
+use crate::{PROFILE_NAME, SEPARATOR_CHARS};
 
 /// What one model's import did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +78,10 @@ pub struct ImportedModel {
 ///
 /// The document is parsed, validated and occupancy-checked whole
 /// before the first write, and any failure refuses the document
-/// whole with nothing written. Each model lands at the curated path
+/// whole with nothing written. The writes themselves run in two
+/// phases, every stored copy before any concept, so a failure
+/// partway cannot leave a concept standing beside a copy that is
+/// not its own document. Each model lands at the curated path
 /// its name derives, with the document's bytes stored verbatim
 /// beside it at the same path with the `.md` extension replaced by
 /// `.osi.yaml`, and the concept's `sources` naming that stored copy.
@@ -134,57 +137,49 @@ pub fn import_osi(
     if plans.iter().any(|plan| !matches!(plan, Plan::Already)) {
         std::fs::create_dir_all(root.join("curated"))?;
     }
+    let mut writes: Vec<ModelWrite<'_>> = Vec::new();
     let mut outcomes = Vec::new();
-    for (index, plan) in plans.into_iter().enumerate() {
+    for (index, plan) in plans.iter().enumerate() {
         let model = &models[index];
         let (concept_rel, stored_rel) = &paths[index];
-        let outcome = match plan {
-            Plan::Already => ImportOutcome::AlreadyImported,
-            Plan::Fresh => {
-                write_model(
-                    root,
-                    &ModelWrite {
-                        model,
-                        shape,
-                        origin,
-                        at,
-                        concept_rel,
-                        stored_rel,
-                        document,
-                        preserved: &[],
-                    },
-                )?;
-                ImportOutcome::Imported
-            }
+        let (preserved, outcome): (&[String], ImportOutcome) = match plan {
+            Plan::Already => (&[], ImportOutcome::AlreadyImported),
+            Plan::Fresh => (&[], ImportOutcome::Imported),
             Plan::Reimport {
                 dropped_verified,
                 dropped_stale_after,
                 preserved,
-            } => {
-                write_model(
-                    root,
-                    &ModelWrite {
-                        model,
-                        shape,
-                        origin,
-                        at,
-                        concept_rel,
-                        stored_rel,
-                        document,
-                        preserved: &preserved,
-                    },
-                )?;
+            } => (
+                preserved.as_slice(),
                 ImportOutcome::Reimported {
-                    dropped_verified,
-                    dropped_stale_after,
-                }
-            }
+                    dropped_verified: *dropped_verified,
+                    dropped_stale_after: *dropped_stale_after,
+                },
+            ),
         };
+        if !matches!(plan, Plan::Already) {
+            writes.push(ModelWrite {
+                model,
+                shape,
+                origin,
+                at,
+                concept_rel,
+                stored_rel,
+                document,
+                preserved,
+            });
+        }
         outcomes.push(ImportedModel {
             name: model.name.clone(),
             path: concept_rel.clone(),
             outcome,
         });
+    }
+    for write in &writes {
+        write_stored_copy(root, write)?;
+    }
+    for write in &writes {
+        write_concept(root, write)?;
     }
     Ok(outcomes)
 }
@@ -211,11 +206,17 @@ struct ModelWrite<'a> {
     preserved: &'a [String],
 }
 
-/// Write one model's stored copy and concept, the copy first so a
+/// Write one model's stored copy, the document's bytes verbatim.
+/// Every model's copy is written before any model's concept, so a
 /// concept never stands in the bundle naming a copy that is not
-/// there yet.
-fn write_model(root: &Path, write: &ModelWrite<'_>) -> std::io::Result<()> {
-    write_via_temp(&root.join(write.stored_rel), write.document)?;
+/// there yet, and a failure partway through the copies leaves no
+/// concept standing beside a stale copy.
+fn write_stored_copy(root: &Path, write: &ModelWrite<'_>) -> std::io::Result<()> {
+    write_via_temp(&root.join(write.stored_rel), write.document)
+}
+
+/// Write one model's concept, its frontmatter and rendered body.
+fn write_concept(root: &Path, write: &ModelWrite<'_>) -> std::io::Result<()> {
     let frontmatter = render_frontmatter(
         write.model,
         write.shape,
@@ -237,7 +238,8 @@ enum Plan {
     /// Nothing stands at the derived path.
     Fresh,
     /// The standing import's stored copy is byte-identical to the
-    /// document handed in.
+    /// document handed in, and the standing body still stands as
+    /// that copy renders it.
     Already,
     /// The standing import's stored copy differs, and the concept
     /// may be rewritten under the preservation rules.
@@ -301,6 +303,12 @@ fn plan_model(
             model.name
         )));
     }
+    if frontmatter.get("superseded_by").is_some() {
+        return Err(invalid_input(format!(
+            "the concept for the model {} carries a superseded_by pointer, and the import reverses no deprecation",
+            model.name
+        )));
+    }
     if !stored_path.exists() {
         return Err(invalid_input(format!(
             "the stored copy at {stored_rel} is missing, so the import cannot tell whether {concept_rel} was edited"
@@ -308,6 +316,7 @@ fn plan_model(
     }
     let stored_bytes = std::fs::read(&stored_path)?;
     if stored_bytes == document.as_bytes() {
+        check_body_untouched(&parsed.body, model, stored_rel, &stored_bytes)?;
         return Ok(Plan::Already);
     }
     plan_reimport(
@@ -337,6 +346,26 @@ fn plan_reimport(
             model.name
         )));
     }
+    check_body_untouched(body, model, stored_rel, stored_bytes)?;
+    Ok(Plan::Reimport {
+        dropped_verified: frontmatter.get("verified").is_some(),
+        dropped_stale_after: frontmatter.get("stale_after").is_some(),
+        preserved: preserved_blocks(text, frontmatter),
+    })
+}
+
+/// Check the standing body still stands as the stored copy renders
+/// it, the test that separates an untouched import from a human
+/// edit. Both re-import paths run it, the changed path before it
+/// rewrites and the no-op path before it certifies the import as
+/// already standing, so a stored copy left ahead of its concept
+/// by an interrupted write is refused loudly instead of certified.
+fn check_body_untouched(
+    body: &str,
+    model: &Model,
+    stored_rel: &str,
+    stored_bytes: &[u8],
+) -> std::io::Result<()> {
     let stored_text = String::from_utf8(stored_bytes.to_vec()).map_err(|_| {
         invalid_input(format!(
             "the stored copy at {stored_rel} is not UTF-8 text, so the import cannot tell whether the concept was edited"
@@ -362,11 +391,7 @@ fn plan_reimport(
             model.name
         )));
     }
-    Ok(Plan::Reimport {
-        dropped_verified: frontmatter.get("verified").is_some(),
-        dropped_stale_after: frontmatter.get("stale_after").is_some(),
-        preserved: preserved_blocks(text, frontmatter),
-    })
+    Ok(())
 }
 
 /// Whether the standing concept's `sources` name the derived
@@ -545,7 +570,7 @@ impl Line {
 
     /// Whether the line opens a block sequence item.
     fn is_dash(&self) -> bool {
-        self.content == "-" || self.content.starts_with("- ")
+        is_dash(&self.content)
     }
 }
 
@@ -636,10 +661,7 @@ impl Node {
 
     /// Look up a key in a mapping node.
     fn get(&self, key: &str) -> Option<&Node> {
-        self.as_map()?
-            .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, node)| node)
+        self.as_map().and_then(|entries| child(entries, key))
     }
 }
 
@@ -724,13 +746,18 @@ impl Parser {
     }
 
     /// The raw lines from `start` to the current position, joined,
-    /// with trailing blank lines trimmed, the span of a block value.
+    /// with trailing blank and comment lines trimmed, the span of a
+    /// block value. A comment standing after a value is not part of
+    /// the value, and a verbatim span must not swallow it.
     fn span_lines(&self, start: usize) -> String {
         let mut raws: Vec<&str> = self.lines[start..self.pos]
             .iter()
             .map(|line| line.raw.as_str())
             .collect();
-        while raws.last().is_some_and(|raw| raw.trim().is_empty()) {
+        while raws
+            .last()
+            .is_some_and(|raw| raw.trim().is_empty() || raw.trim_start().starts_with('#'))
+        {
             raws.pop();
         }
         raws.join("\n")
@@ -1005,6 +1032,12 @@ impl Parser {
             if line.indent <= cont_threshold {
                 break;
             }
+            if split_key(&line.content).is_some() {
+                return Err(format!(
+                    "line {} is a mapping entry folded into a plain scalar, which is outside the subset",
+                    line.number
+                ));
+            }
             self.pos = probe + 1;
             if blanks == 0 {
                 value.push(' ');
@@ -1214,7 +1247,15 @@ fn scan_quoted(text: &str, quote: char, number: usize) -> Result<Option<(String,
                 index += 2;
                 continue;
             }
-            let folded = fold_breaks(&text[quote.len_utf8()..index]);
+            let raw = &text[quote.len_utf8()..index];
+            let dropped;
+            let raw = if quote == '"' {
+                dropped = drop_escaped_breaks(raw);
+                dropped.as_str()
+            } else {
+                raw
+            };
+            let folded = fold_breaks(raw);
             let value = if quote == '\'' {
                 folded.replace("''", "'")
             } else {
@@ -1225,6 +1266,40 @@ fn scan_quoted(text: &str, quote: char, number: usize) -> Result<Option<(String,
         index += ch.len_utf8();
     }
     Ok(None)
+}
+
+/// Drop the escaped line breaks from a double-quoted scalar's raw
+/// text, before its breaks fold. A backslash standing immediately
+/// before a break escapes the break, which then contributes
+/// nothing, not even the space a folded break stands for, and the
+/// continuation line's indentation falls away with it. A backslash
+/// before anything else stands as written, in its pair, for the
+/// escape resolution that follows the folding.
+fn drop_escaped_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('\n') => {
+                for next in chars.by_ref() {
+                    if next != ' ' && next != '\t' {
+                        out.push(next);
+                        break;
+                    }
+                }
+            }
+            Some(other) => {
+                out.push(ch);
+                out.push(other);
+            }
+            None => out.push(ch),
+        }
+    }
+    out
 }
 
 /// Fold the line breaks inside a quoted scalar as YAML folds them.
@@ -1334,28 +1409,36 @@ fn resolve_escapes(text: &str, number: usize) -> Result<String, String> {
 }
 
 /// The value of a folded block scalar's lines. Single breaks fold
-/// to spaces, blank lines stand as line breaks, and clip chomping
-/// adds the one trailing break strip chomping withholds.
+/// to spaces, except the breaks standing next to a more-indented
+/// line, which YAML's folded style keeps as breaks; blank lines
+/// stand as line breaks, and clip chomping adds the one trailing
+/// break strip chomping withholds. A line is more-indented when it
+/// keeps leading spaces after the block's own indent is stripped.
 fn fold_block_lines(lines: &[String], strip: bool) -> String {
     let mut out = String::new();
     let mut breaks = 0usize;
     let mut started = false;
+    let mut previous_more_indented = false;
     for line in lines {
         if line.is_empty() {
             breaks += 1;
             continue;
         }
+        let more_indented = line.starts_with(' ');
         if started {
-            if breaks == 0 {
-                out.push(' ');
-            } else {
+            if breaks > 0 {
                 out.push_str(&"\n".repeat(breaks));
+            } else if more_indented || previous_more_indented {
+                out.push('\n');
+            } else {
+                out.push(' ');
             }
         } else if breaks > 0 {
             out.push_str(&"\n".repeat(breaks));
         }
         breaks = 0;
         started = true;
+        previous_more_indented = more_indented;
         out.push_str(line);
     }
     if !strip && started {
@@ -1746,16 +1829,12 @@ enum AiValue {
     Raw(String),
 }
 
-/// The separator characters a name in the bundle cannot carry, the
-/// queue's own set.
-const SEPARATORS: [char; 7] = [
-    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
-];
-
 /// Refuse a name carrying a separator character, because names
-/// render inside authored lines and print in command output.
+/// render inside authored lines and print in command output. The
+/// set is the crate's shared `SEPARATOR_CHARS`, the same set the
+/// re-verification queue refuses in its paths.
 fn check_name(name: &str, what: &str) -> Result<(), String> {
-    if name.chars().any(|ch| SEPARATORS.contains(&ch)) {
+    if name.chars().any(|ch| SEPARATOR_CHARS.contains(&ch)) {
         return Err(format!(
             "the {what} {name} carries a separator character, which a name in the bundle cannot carry"
         ));
@@ -1930,7 +2009,7 @@ fn extract_model(node: &Node, shape: Shape) -> Result<Model, String> {
         metrics,
         extensions,
     };
-    validate_model(&model)?;
+    validate_model(&model, shape)?;
     Ok(model)
 }
 
@@ -1941,6 +2020,7 @@ fn extract_dataset(node: &Node, shape: Shape) -> Result<Dataset, String> {
     check_name(&name, "dataset name")?;
     let owner = format!("dataset {name}");
     let source = required_text(entries, "source", &owner)?;
+    check_name(&source, "dataset source")?;
     let description = optional_text(entries, "description", &owner)?;
     let ai_context = extract_ai_context(entries, &owner)?;
     let primary_key = optional_text_list(entries, "primary_key", &owner)?;
@@ -2093,12 +2173,13 @@ fn extract_columns(
 /// Extract an expression, enforcing the shape's own rule, the
 /// current shape requiring a sql form or at least one dialect and
 /// the earlier shapes requiring at least one dialect entry
-/// carrying its dialect and expression keys. The text is carried
-/// verbatim and never parsed.
+/// carrying its dialect and expression keys. An sql value that is
+/// empty text is no sql form, as a required field's empty text is
+/// no value. The text is carried verbatim and never parsed.
 fn extract_expression(node: &Node, shape: Shape, owner: &str) -> Result<Expression, String> {
     let what = format!("the expression of {owner}");
     let entries = entries_of(node, &what)?;
-    let sql = optional_text(entries, "sql", &what)?;
+    let sql = optional_text(entries, "sql", &what)?.filter(|text| !text.is_empty());
     let mut dialects = Vec::new();
     if let Some(node) = child(entries, "dialects") {
         let Some(items) = node.as_list() else {
@@ -2238,47 +2319,117 @@ fn extract_extensions(
     Ok(out)
 }
 
+/// Whether two names are the same name under the shape's
+/// resolution rule, the one place the rule lives. The current
+/// shape resolves regular identifiers case-insensitively, as its
+/// own text states, so its validation compares without case. The
+/// earlier shapes resolve keys and columns against the source,
+/// and their names compare as written.
+fn names_match(shape: Shape, left: &str, right: &str) -> bool {
+    match shape {
+        Shape::Current => left.eq_ignore_ascii_case(right),
+        Shape::Released | Shape::EarlierFlat => left == right,
+    }
+}
+
 /// The cross-checks extraction cannot make locally, dataset name
 /// uniqueness, field and key integrity within a dataset, and
-/// relationship endpoints among the model's datasets.
-fn validate_model(model: &Model) -> Result<(), String> {
+/// relationship endpoints and columns among the model's datasets.
+fn validate_model(model: &Model, shape: Shape) -> Result<(), String> {
     for (index, dataset) in model.datasets.iter().enumerate() {
         if model.datasets[..index]
             .iter()
-            .any(|standing| standing.name == dataset.name)
+            .any(|standing| names_match(shape, &standing.name, &dataset.name))
         {
             return Err(format!(
                 "the model {} carries two datasets named {}",
                 model.name, dataset.name
             ));
         }
-        validate_dataset(dataset)?;
+        validate_dataset(dataset, shape)?;
     }
+    let dataset_named = |name: &str| {
+        model
+            .datasets
+            .iter()
+            .find(|dataset| names_match(shape, &dataset.name, name))
+    };
     for relationship in &model.relationships {
+        let mut endpoints: Vec<&Dataset> = Vec::new();
         for endpoint in [&relationship.from, &relationship.to] {
-            if !model
-                .datasets
-                .iter()
-                .any(|dataset| &dataset.name == endpoint)
-            {
+            let Some(dataset) = dataset_named(endpoint) else {
                 return Err(format!(
                     "relationship {} names the dataset {endpoint}, which the model {} does not carry",
                     relationship.name, model.name
                 ));
-            }
+            };
+            endpoints.push(dataset);
+        }
+        if relationship.from_columns.len() != relationship.to_columns.len() {
+            return Err(format!(
+                "relationship {} carries {} from_columns against {} to_columns, and the two arrays must carry the same number of columns",
+                relationship.name,
+                relationship.from_columns.len(),
+                relationship.to_columns.len()
+            ));
+        }
+        if matches!(shape, Shape::Current) {
+            check_relationship_columns(
+                relationship,
+                &relationship.from_columns,
+                "from",
+                endpoints[0],
+                shape,
+            )?;
+            check_relationship_columns(
+                relationship,
+                &relationship.to_columns,
+                "to",
+                endpoints[1],
+                shape,
+            )?;
         }
     }
     Ok(())
 }
 
-/// The within-dataset cross-checks, field name uniqueness, the
-/// field and metric name separation, and keys naming fields the
-/// dataset declares.
-fn validate_dataset(dataset: &Dataset) -> Result<(), String> {
+/// Check one side of a relationship's columns against the fields
+/// of the dataset they stand on. The check runs only under the
+/// current shape, whose columns name dataset fields; the earlier
+/// shapes' columns name source columns, which the importer does
+/// not carry and so cannot check.
+fn check_relationship_columns(
+    relationship: &Relationship,
+    columns: &[String],
+    side: &str,
+    dataset: &Dataset,
+    shape: Shape,
+) -> Result<(), String> {
+    for column in columns {
+        if !dataset
+            .fields
+            .iter()
+            .any(|field| names_match(shape, &field.name, column))
+        {
+            return Err(format!(
+                "relationship {} names the column {column} in its {side}_columns, which dataset {} does not declare",
+                relationship.name, dataset.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The within-dataset cross-checks, field name uniqueness and the
+/// field and metric name separation under the shape's resolution
+/// rule, and, under the current shape only, keys naming fields
+/// the dataset declares. The earlier shapes' keys name source
+/// columns, which the importer does not carry and so cannot check.
+fn validate_dataset(dataset: &Dataset, shape: Shape) -> Result<(), String> {
     for (index, field) in dataset.fields.iter().enumerate() {
         if dataset.fields[..index]
             .iter()
-            .any(|standing| standing.name == field.name)
+            .any(|standing| names_match(shape, &standing.name, &field.name))
         {
             return Err(format!(
                 "dataset {} carries two fields named {}",
@@ -2288,7 +2439,7 @@ fn validate_dataset(dataset: &Dataset) -> Result<(), String> {
         if dataset
             .metrics
             .iter()
-            .any(|metric| metric.name == field.name)
+            .any(|metric| names_match(shape, &metric.name, &field.name))
         {
             return Err(format!(
                 "dataset {} carries a field and a metric both named {}",
@@ -2296,22 +2447,29 @@ fn validate_dataset(dataset: &Dataset) -> Result<(), String> {
             ));
         }
     }
-    let declared = |name: &str| dataset.fields.iter().any(|field| field.name == name);
-    for key in &dataset.primary_key {
-        if !declared(key) {
-            return Err(format!(
-                "the primary key of dataset {} names {key}, which the dataset does not declare",
-                dataset.name
-            ));
-        }
-    }
-    for group in &dataset.unique_keys {
-        for key in group {
+    if matches!(shape, Shape::Current) {
+        let declared = |name: &str| {
+            dataset
+                .fields
+                .iter()
+                .any(|field| names_match(shape, &field.name, name))
+        };
+        for key in &dataset.primary_key {
             if !declared(key) {
                 return Err(format!(
-                    "a unique key of dataset {} names {key}, which the dataset does not declare",
+                    "the primary key of dataset {} names {key}, which the dataset does not declare",
                     dataset.name
                 ));
+            }
+        }
+        for group in &dataset.unique_keys {
+            for key in group {
+                if !declared(key) {
+                    return Err(format!(
+                        "a unique key of dataset {} names {key}, which the dataset does not declare",
+                        dataset.name
+                    ));
+                }
             }
         }
     }
@@ -2755,6 +2913,31 @@ mod tests {
         assert_eq!(
             items[1].get("name").and_then(super::Node::as_scalar),
             Some("two")
+        );
+    }
+
+    #[test]
+    fn double_quoted_scalars_drop_their_escaped_breaks() {
+        let document = ["a: \"abc\\", "  def\"", "b: \"one", "  two\""].join("\n") + "\n";
+        let node = parse_yaml(&document).expect("document parses");
+        let entries = node.as_map().expect("root is a mapping");
+        assert_eq!(entries[0].1.as_scalar(), Some("abcdef"));
+        assert_eq!(entries[1].1.as_scalar(), Some("one two"));
+    }
+
+    #[test]
+    fn folded_block_scalars_keep_breaks_around_more_indented_lines() {
+        let node = parse_yaml("a: >\n  one\n    indented\n  two\n").expect("document parses");
+        let entries = node.as_map().expect("root is a mapping");
+        assert_eq!(entries[0].1.as_scalar(), Some("one\n  indented\ntwo\n"));
+    }
+
+    #[test]
+    fn a_mapping_entry_inside_a_plain_scalar_is_refused() {
+        let error = parse_yaml("a: one\n  key: value\n").expect_err("the document is refused");
+        assert!(
+            error.contains("plain scalar"),
+            "the refusal names the plain scalar, got: {error}"
         );
     }
 
