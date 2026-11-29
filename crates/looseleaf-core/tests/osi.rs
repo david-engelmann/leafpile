@@ -41,6 +41,10 @@ datasets:
         datatype: Integer
         expression:
           sql: order_id
+      - name: order_number
+        datatype: Text
+        expression:
+          sql: order_number
       - name: order_total
         datatype: Decimal
         label: Order total
