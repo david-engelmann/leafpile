@@ -1,0 +1,2784 @@
+//! Importing OSI semantic models as curated concepts.
+//!
+//! The Open Semantic Interchange (OSI) specification describes a
+//! semantic model, datasets with fields and metrics, relationships
+//! between datasets, and vendor extension areas, as a YAML document.
+//! This module is the import the programme chose for OSI support, a
+//! reader. It parses one document in a bounded YAML subset, checks
+//! the structural carriage faithful rendering requires, and writes
+//! one curated concept per model into a bundle, with the document's
+//! own bytes stored beside the concept as its provenance. It never
+//! parses or evaluates an expression, and it authors no claims.
+//!
+//! Three document shapes are carried, dispatched by shape first. A
+//! document whose root carries a `semantic_model` key is read under
+//! the wrapped rules of the released shape, version 0.1.1, whose
+//! extension area is `custom_extensions` with its data a JSON string
+//! and whose expressions are dialect lists. A flat document declares
+//! its version. Version 0.3.0.dev0 is the current shape, extension
+//! area `nonportable_extensions` with object data and expressions in
+//! a sql form or dialects. Version 0.2.0.dev0 is the earlier flat
+//! shape, `custom_extensions` with string data, recorded under the
+//! version it declares. Any other version, and a flat document
+//! declaring 0.1.1, is refused by name.
+//!
+//! Every document-derived string renders through the neutralization
+//! rule in `push_text`, `push_labelled` and `push_code`. A string
+//! carrying line breaks renders blockquoted in full, so no document
+//! line ever stands at the start of a body line where the claim
+//! grammar, the superseded-section grammar or a heading could take
+//! hold of it, and extension data renders verbatim, as its exact
+//! source span, because a fenced block alone would not stop the
+//! claim scanner, which reads fences as ordinary lines, so the
+//! fence stands blockquoted with the rest of the quotation.
+
+use std::path::Path;
+
+use crate::PROFILE_NAME;
+use crate::frontmatter::{Frontmatter, Value, parse_document};
+use crate::indexes::frontmatter_span;
+use crate::registry::escape_quoted;
+use crate::stamps::stamp_parts;
+use crate::write::{invalid_input, render_scalar, write_via_temp};
+
+/// What one model's import did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportOutcome {
+    /// The concept and its stored copy were written by this call.
+    Imported,
+    /// A standing import of the same model holds a stored copy
+    /// byte-identical to the document handed in, and nothing was
+    /// written, whatever the stated time.
+    AlreadyImported,
+    /// A standing import of the same model held a different stored
+    /// copy, and the concept was rewritten under the preservation
+    /// rules. The two flags name the stamps the rewrite dropped,
+    /// because verification attests content that has changed.
+    Reimported {
+        /// Whether a standing `verified` stamp was dropped.
+        dropped_verified: bool,
+        /// Whether a standing `stale_after` date was dropped.
+        dropped_stale_after: bool,
+    },
+}
+
+/// One model's import result, in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedModel {
+    /// The model's name, as the document carries it.
+    pub name: String,
+    /// The bundle-relative path of the concept.
+    pub path: String,
+    /// What the import did for this model.
+    pub outcome: ImportOutcome,
+}
+
+/// Import one OSI document into a bundle, one curated concept per
+/// semantic model the document carries.
+///
+/// The document is parsed, validated and occupancy-checked whole
+/// before the first write, and any failure refuses the document
+/// whole with nothing written. Each model lands at the curated path
+/// its name derives, with the document's bytes stored verbatim
+/// beside it at the same path with the `.md` extension replaced by
+/// `.osi.yaml`, and the concept's `sources` naming that stored copy.
+/// A standing import of the same model whose stored copy is
+/// byte-identical to the document is reported already imported and
+/// written nothing. A standing import whose stored copy differs is
+/// rewritten under the preservation rules, unknown frontmatter keys
+/// carried over untouched, the `verified` stamp and any `stale_after`
+/// dropped and reported in the outcome, a standing `superseded_by`
+/// refusing outright, and a body differing from the stored copy's
+/// rendering refusing as a human edit the import will not overwrite.
+/// Anything else standing at the derived path is refused by name.
+///
+/// # Errors
+///
+/// Returns an error when the stamp is not a real calendar date with
+/// an optional real time, when the origin names nothing, when the
+/// document does not parse in the carried YAML subset or fails a
+/// carriage check, when two models derive the same path or a path
+/// is reserved or underivable, when what stands at a derived path
+/// is not this model's import, or when a write fails.
+pub fn import_osi(
+    root: &Path,
+    document: &str,
+    origin: &str,
+    at: &str,
+) -> std::io::Result<Vec<ImportedModel>> {
+    if stamp_parts(at).is_none() {
+        return Err(invalid_input(format!(
+            "the stamp {at} is not a real calendar date with an optional real time"
+        )));
+    }
+    if origin.trim().is_empty() {
+        return Err(invalid_input("the origin names nothing".to_owned()));
+    }
+    let (shape, models) = parse_osi_document(document).map_err(invalid_input)?;
+    let mut paths: Vec<(String, String)> = Vec::new();
+    for model in &models {
+        let derived = derived_paths(&model.name).map_err(invalid_input)?;
+        if paths.iter().any(|(concept, _)| *concept == derived.0) {
+            return Err(invalid_input(format!(
+                "two models in the document derive the same path {}, and the import writes one concept per path",
+                derived.0
+            )));
+        }
+        paths.push(derived);
+    }
+    let mut plans = Vec::new();
+    for (index, model) in models.iter().enumerate() {
+        let (concept_rel, stored_rel) = &paths[index];
+        plans.push(plan_model(root, model, concept_rel, stored_rel, document)?);
+    }
+    if plans.iter().any(|plan| !matches!(plan, Plan::Already)) {
+        std::fs::create_dir_all(root.join("curated"))?;
+    }
+    let mut outcomes = Vec::new();
+    for (index, plan) in plans.into_iter().enumerate() {
+        let model = &models[index];
+        let (concept_rel, stored_rel) = &paths[index];
+        let outcome = match plan {
+            Plan::Already => ImportOutcome::AlreadyImported,
+            Plan::Fresh => {
+                write_model(
+                    root,
+                    &ModelWrite {
+                        model,
+                        shape,
+                        origin,
+                        at,
+                        concept_rel,
+                        stored_rel,
+                        document,
+                        preserved: &[],
+                    },
+                )?;
+                ImportOutcome::Imported
+            }
+            Plan::Reimport {
+                dropped_verified,
+                dropped_stale_after,
+                preserved,
+            } => {
+                write_model(
+                    root,
+                    &ModelWrite {
+                        model,
+                        shape,
+                        origin,
+                        at,
+                        concept_rel,
+                        stored_rel,
+                        document,
+                        preserved: &preserved,
+                    },
+                )?;
+                ImportOutcome::Reimported {
+                    dropped_verified,
+                    dropped_stale_after,
+                }
+            }
+        };
+        outcomes.push(ImportedModel {
+            name: model.name.clone(),
+            path: concept_rel.clone(),
+            outcome,
+        });
+    }
+    Ok(outcomes)
+}
+
+/// The fixed facts of one model's write, bundled so the write
+/// helper takes the bundle root and this one record.
+struct ModelWrite<'a> {
+    /// The model being written.
+    model: &'a Model,
+    /// The document's shape.
+    shape: Shape,
+    /// The origin as handed to the command.
+    origin: &'a str,
+    /// The import's stated time.
+    at: &'a str,
+    /// The concept's bundle-relative path.
+    concept_rel: &'a str,
+    /// The stored copy's bundle-relative path.
+    stored_rel: &'a str,
+    /// The document's bytes, stored verbatim.
+    document: &'a str,
+    /// The preserved unknown-key frontmatter blocks, for a
+    /// re-import, empty for a fresh import.
+    preserved: &'a [String],
+}
+
+/// Write one model's stored copy and concept, the copy first so a
+/// concept never stands in the bundle naming a copy that is not
+/// there yet.
+fn write_model(root: &Path, write: &ModelWrite<'_>) -> std::io::Result<()> {
+    write_via_temp(&root.join(write.stored_rel), write.document)?;
+    let frontmatter = render_frontmatter(
+        write.model,
+        write.shape,
+        write.origin,
+        write.at,
+        write.stored_rel,
+        write.preserved,
+    );
+    let text = format!(
+        "{frontmatter}{}",
+        body_in_file(write.model, write.shape, write.stored_rel)
+    );
+    write_via_temp(&root.join(write.concept_rel), &text)
+}
+
+/// What the occupancy check decided for one model, before any
+/// write, so a refusal anywhere refuses the document whole.
+enum Plan {
+    /// Nothing stands at the derived path.
+    Fresh,
+    /// The standing import's stored copy is byte-identical to the
+    /// document handed in.
+    Already,
+    /// The standing import's stored copy differs, and the concept
+    /// may be rewritten under the preservation rules.
+    Reimport {
+        /// Whether a standing `verified` stamp will be dropped.
+        dropped_verified: bool,
+        /// Whether a standing `stale_after` date will be dropped.
+        dropped_stale_after: bool,
+        /// The raw frontmatter blocks of the unknown keys the
+        /// rewrite carries over untouched.
+        preserved: Vec<String>,
+    },
+}
+
+/// Decide one model's act from what stands at its derived path,
+/// following the occupancy rule. The marker keys identify an
+/// import, and the stored copy's bytes decide between the no-op
+/// and the changed re-import.
+fn plan_model(
+    root: &Path,
+    model: &Model,
+    concept_rel: &str,
+    stored_rel: &str,
+    document: &str,
+) -> std::io::Result<Plan> {
+    let concept_path = root.join(concept_rel);
+    let stored_path = root.join(stored_rel);
+    if !concept_path.exists() {
+        if stored_path.exists() {
+            return Err(invalid_input(format!(
+                "a stored OSI copy stands at {stored_rel} with no import concept beside it, and the import cannot tell what it belongs to"
+            )));
+        }
+        return Ok(Plan::Fresh);
+    }
+    let text = std::fs::read_to_string(&concept_path)?;
+    let parsed = parse_document(&text);
+    let not_owned = || {
+        invalid_input(format!(
+            "{concept_rel} already carries a concept the import did not write, and the import overwrites nothing it does not own"
+        ))
+    };
+    let Some(frontmatter) = parsed.frontmatter.as_ref() else {
+        return Err(not_owned());
+    };
+    match frontmatter.get_scalar("x-looseleaf-osi-model") {
+        None => return Err(not_owned()),
+        Some(other) if other != model.name => {
+            return Err(invalid_input(format!(
+                "{concept_rel} already carries the import of the model {other}, and the import overwrites nothing it does not own"
+            )));
+        }
+        Some(_) => {}
+    }
+    if frontmatter.get_scalar("x-looseleaf-osi-version").is_none() {
+        return Err(not_owned());
+    }
+    if !sources_name(frontmatter, stored_rel) {
+        return Err(invalid_input(format!(
+            "{concept_rel} is an import of the model {} from a different stored copy than {stored_rel}, and the import overwrites nothing it does not own",
+            model.name
+        )));
+    }
+    if !stored_path.exists() {
+        return Err(invalid_input(format!(
+            "the stored copy at {stored_rel} is missing, so the import cannot tell whether {concept_rel} was edited"
+        )));
+    }
+    let stored_bytes = std::fs::read(&stored_path)?;
+    if stored_bytes == document.as_bytes() {
+        return Ok(Plan::Already);
+    }
+    plan_reimport(
+        &text,
+        frontmatter,
+        &parsed.body,
+        model,
+        stored_rel,
+        &stored_bytes,
+    )
+}
+
+/// The changed re-import's checks and preservation plan, for a
+/// standing import whose stored copy differs from the document
+/// handed in.
+fn plan_reimport(
+    text: &str,
+    frontmatter: &Frontmatter,
+    body: &str,
+    model: &Model,
+    stored_rel: &str,
+    stored_bytes: &[u8],
+) -> std::io::Result<Plan> {
+    if frontmatter.get("superseded_by").is_some() {
+        return Err(invalid_input(format!(
+            "the concept for the model {} carries a superseded_by pointer, and the import reverses no deprecation",
+            model.name
+        )));
+    }
+    let stored_text = String::from_utf8(stored_bytes.to_vec()).map_err(|_| {
+        invalid_input(format!(
+            "the stored copy at {stored_rel} is not UTF-8 text, so the import cannot tell whether the concept was edited"
+        ))
+    })?;
+    let (stored_shape, stored_models) = parse_osi_document(&stored_text).map_err(|error| {
+        invalid_input(format!(
+            "the stored copy at {stored_rel} no longer parses, {error}"
+        ))
+    })?;
+    let Some(stored_model) = stored_models
+        .iter()
+        .find(|stored| stored.name == model.name)
+    else {
+        return Err(invalid_input(format!(
+            "the stored copy at {stored_rel} carries no model named {}, so the import cannot tell whether the concept was edited",
+            model.name
+        )));
+    };
+    if body_in_file(stored_model, stored_shape, stored_rel) != body {
+        return Err(invalid_input(format!(
+            "the concept for the model {} has been edited since its import, and the import writes only a concept that still stands as it rendered it; reconcile the edits by hand",
+            model.name
+        )));
+    }
+    Ok(Plan::Reimport {
+        dropped_verified: frontmatter.get("verified").is_some(),
+        dropped_stale_after: frontmatter.get("stale_after").is_some(),
+        preserved: preserved_blocks(text, frontmatter),
+    })
+}
+
+/// Whether the standing concept's `sources` name the derived
+/// stored copy, the test that separates this import's own concept
+/// from an import of the same model made from a different copy.
+fn sources_name(frontmatter: &Frontmatter, stored_rel: &str) -> bool {
+    let Some(Value::List(items)) = frontmatter.get("sources") else {
+        return false;
+    };
+    items.iter().any(|item| match item {
+        Value::Scalar(text) => text == stored_rel,
+        Value::Map(_) => item.get("resource").and_then(Value::as_scalar) == Some(stored_rel),
+        Value::List(_) => false,
+    })
+}
+
+/// The frontmatter keys the import itself writes or drops on a
+/// re-import. Every other standing key is an unknown key, and the
+/// profile's rule carries unknown keys over untouched.
+const MANAGED_KEYS: [&str; 11] = [
+    "type",
+    "title",
+    "description",
+    "generated",
+    "sources",
+    "verified",
+    "stale_after",
+    "superseded_by",
+    "x-looseleaf-osi-version",
+    "x-looseleaf-osi-model",
+    "x-looseleaf-osi-source",
+];
+
+/// The raw frontmatter blocks of the standing concept's unknown
+/// keys, in their standing order, carried byte for byte into the
+/// rewritten concept's frontmatter.
+fn preserved_blocks(text: &str, frontmatter: &Frontmatter) -> Vec<String> {
+    let wanted: Vec<&str> = frontmatter
+        .entries()
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| !MANAGED_KEYS.contains(key))
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let Some((span, _)) = frontmatter_span(text) else {
+        return Vec::new();
+    };
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    for line in span.lines().skip(1) {
+        if line.trim_end() == "---" {
+            break;
+        }
+        if let Some(key) = top_entry_key(line) {
+            if let Some((done_key, block)) = current.take()
+                && wanted.contains(&done_key.as_str())
+            {
+                blocks.push(block.join("\n"));
+            }
+            current = Some((key, vec![line.to_owned()]));
+        } else if let Some((_, block)) = &mut current {
+            block.push(line.to_owned());
+        }
+    }
+    if let Some((done_key, block)) = current.take()
+        && wanted.contains(&done_key.as_str())
+    {
+        blocks.push(block.join("\n"));
+    }
+    blocks
+}
+
+/// The key of a top-level frontmatter entry line, when the line is
+/// one. The key rule is the frontmatter parser's own, shared
+/// through `is_valid_key`, so this reader cannot diverge from it.
+fn top_entry_key(line: &str) -> Option<String> {
+    if line.starts_with([' ', '\t']) {
+        return None;
+    }
+    let colon = line.find(':')?;
+    let key = &line[..colon];
+    if crate::frontmatter::is_valid_key(key) {
+        Some(key.to_owned())
+    } else {
+        None
+    }
+}
+
+/// The concept and stored-copy paths a model name derives, under
+/// the slug rule. A derivation landing on a reserved name or on no
+/// name at all is refused by name.
+fn derived_paths(model_name: &str) -> Result<(String, String), String> {
+    let slug = slug_of(model_name);
+    if slug.is_empty() {
+        return Err(format!(
+            "the model name {model_name} derives no path in the curated layer"
+        ));
+    }
+    if slug == "index" || slug == "log" {
+        return Err(format!(
+            "the model name {model_name} derives the reserved path curated/{slug}.md"
+        ));
+    }
+    Ok((
+        format!("curated/{slug}.md"),
+        format!("curated/{slug}.osi.yaml"),
+    ))
+}
+
+/// The slug a model name derives. The name is lowercased, runs of
+/// characters outside lowercase letters, digits and dashes collapse
+/// to single dashes, and leading and trailing dashes are trimmed.
+fn slug_of(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_was_dash = true;
+    for ch in name.chars().flat_map(char::to_lowercase) {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' {
+            slug.push(ch);
+            last_was_dash = ch == '-';
+        } else if !last_was_dash {
+            slug.push('-');
+            last_was_dash = true;
+        }
+    }
+    slug.trim_matches('-').to_owned()
+}
+
+// ---------------------------------------------------------------------
+// The bounded YAML reader.
+//
+// The reader carries the subset the OSI grammar needs, block
+// mappings, block sequences including sequences of mappings, flow
+// sequences of scalars, empty flow collections, plain scalars with
+// their continuation lines folded as YAML folds them, single and
+// double quoted scalars, block scalars in their literal and folded
+// forms with plain or strip chomping, and comments. Constructs
+// outside the subset are refused with a named error rather than
+// misread, anchors and aliases, tags, non-empty flow mappings,
+// multi-document streams, keep chomping, block scalar indentation
+// indicators and duplicate mapping keys among them. Every node
+// retains the exact source span of its value, which the extension
+// rendering relies on for its verbatim duty.
+// ---------------------------------------------------------------------
+
+/// One source line, its number and indentation precomputed.
+#[derive(Debug, Clone)]
+struct Line {
+    /// The 1-based line number, for refusal messages.
+    number: usize,
+    /// The count of leading spaces.
+    indent: usize,
+    /// The line past its indentation.
+    content: String,
+    /// The line as written, without its ending.
+    raw: String,
+}
+
+impl Line {
+    /// Whether the line carries nothing but indentation.
+    fn blank(&self) -> bool {
+        self.content.is_empty()
+    }
+
+    /// Whether the line is a comment and nothing else.
+    fn comment(&self) -> bool {
+        self.content.starts_with('#')
+    }
+
+    /// Whether the line is structurally invisible, blank or a
+    /// comment.
+    fn ignorable(&self) -> bool {
+        self.blank() || self.comment()
+    }
+
+    /// Whether the line opens a block sequence item.
+    fn is_dash(&self) -> bool {
+        self.content == "-" || self.content.starts_with("- ")
+    }
+}
+
+/// Split a document into its lines, folding CRLF endings to LF.
+fn logical_lines(text: &str) -> Vec<Line> {
+    text.split('\n')
+        .enumerate()
+        .map(|(index, raw)| {
+            let raw = raw.strip_suffix('\r').unwrap_or(raw);
+            let indent = raw.len() - raw.trim_start_matches(' ').len();
+            Line {
+                number: index + 1,
+                indent,
+                content: raw[indent..].to_owned(),
+                raw: raw.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// Refuse a line whose indentation carries a tab, the frontmatter
+/// subset's own refusal, so the two readers agree on the shape.
+fn check_indentation(line: &Line) -> Result<(), String> {
+    let prefix_len = line.raw.len() - line.raw.trim_start().len();
+    if line.raw[..prefix_len].contains('\t') {
+        return Err(format!(
+            "line {} uses a tab, which is outside the subset",
+            line.number
+        ));
+    }
+    Ok(())
+}
+
+/// A parsed YAML node. The span is the exact source text of the
+/// value, the raw token for an inline value and the raw lines for
+/// a block value, which extension data renders verbatim.
+#[derive(Debug, Clone, PartialEq)]
+struct Node {
+    /// The exact source text of the value.
+    span: String,
+    /// The node's shape and content.
+    kind: NodeKind,
+}
+
+/// The shape of a parsed YAML node.
+#[derive(Debug, Clone, PartialEq)]
+enum NodeKind {
+    /// A scalar, decoded.
+    Scalar(String),
+    /// A sequence, in document order.
+    List(Vec<Node>),
+    /// A mapping, entries in document order.
+    Map(Vec<(String, Node)>),
+}
+
+impl Node {
+    /// A scalar node with its decoded text and source span.
+    fn scalar(text: String, span: String) -> Node {
+        Node {
+            span,
+            kind: NodeKind::Scalar(text),
+        }
+    }
+
+    /// The entries when this node is a mapping.
+    fn as_map(&self) -> Option<&[(String, Node)]> {
+        match &self.kind {
+            NodeKind::Map(entries) => Some(entries),
+            NodeKind::Scalar(_) | NodeKind::List(_) => None,
+        }
+    }
+
+    /// The items when this node is a sequence.
+    fn as_list(&self) -> Option<&[Node]> {
+        match &self.kind {
+            NodeKind::List(items) => Some(items),
+            NodeKind::Scalar(_) | NodeKind::Map(_) => None,
+        }
+    }
+
+    /// The text when this node is a scalar.
+    fn as_scalar(&self) -> Option<&str> {
+        match &self.kind {
+            NodeKind::Scalar(text) => Some(text),
+            NodeKind::List(_) | NodeKind::Map(_) => None,
+        }
+    }
+
+    /// Look up a key in a mapping node.
+    fn get(&self, key: &str) -> Option<&Node> {
+        self.as_map()?
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, node)| node)
+    }
+}
+
+/// Look up a key in mapping entries.
+fn child<'a>(entries: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
+    entries
+        .iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, node)| node)
+}
+
+/// Parse a document in the carried subset. Document markers and
+/// directives are refused up front, because a block scalar's
+/// content lines are read raw further down and a marker at
+/// column zero can only be a marker.
+fn parse_yaml(text: &str) -> Result<Node, String> {
+    let lines = logical_lines(text);
+    for line in &lines {
+        if line.indent == 0 {
+            if line.content == "---" || line.content == "..." || line.content.starts_with("--- ") {
+                return Err(format!(
+                    "line {} carries a document marker, and multi-document streams are outside the subset",
+                    line.number
+                ));
+            }
+            if line.content.starts_with('%') {
+                return Err(format!(
+                    "line {} carries a YAML directive, which is outside the subset",
+                    line.number
+                ));
+            }
+        }
+    }
+    let mut parser = Parser { lines, pos: 0 };
+    let node = parser.parse_block()?;
+    if let Some(index) = parser.peek()? {
+        let line = &parser.lines[index];
+        return Err(format!(
+            "line {} does not fit the document above it",
+            line.number
+        ));
+    }
+    Ok(node)
+}
+
+/// The recursive descent over the document's lines. `pos` is the
+/// next unconsumed line; structural reads go through `peek`, which
+/// skips blank and comment lines and checks the indentation of the
+/// line it lands on, while block scalars consume raw lines directly
+/// because their content is literal.
+struct Parser {
+    /// Every line of the document.
+    lines: Vec<Line>,
+    /// The next unconsumed line index.
+    pos: usize,
+}
+
+impl Parser {
+    /// The index of the next structural line, skipping blank and
+    /// comment lines, without consuming it.
+    fn peek(&self) -> Result<Option<usize>, String> {
+        let mut index = self.pos;
+        while index < self.lines.len() {
+            let line = &self.lines[index];
+            if line.ignorable() {
+                index += 1;
+                continue;
+            }
+            check_indentation(line)?;
+            return Ok(Some(index));
+        }
+        Ok(None)
+    }
+
+    /// Advance `pos` to the next structural line.
+    fn skip_ignorable(&mut self) -> Result<(), String> {
+        match self.peek()? {
+            Some(index) => self.pos = index,
+            None => self.pos = self.lines.len(),
+        }
+        Ok(())
+    }
+
+    /// The raw lines from `start` to the current position, joined,
+    /// with trailing blank lines trimmed, the span of a block value.
+    fn span_lines(&self, start: usize) -> String {
+        let mut raws: Vec<&str> = self.lines[start..self.pos]
+            .iter()
+            .map(|line| line.raw.as_str())
+            .collect();
+        while raws.last().is_some_and(|raw| raw.trim().is_empty()) {
+            raws.pop();
+        }
+        raws.join("\n")
+    }
+
+    /// Parse the block node standing at the next structural line, a
+    /// sequence, a mapping or a bare scalar.
+    fn parse_block(&mut self) -> Result<Node, String> {
+        let Some(index) = self.peek()? else {
+            return Ok(Node::scalar(String::new(), String::new()));
+        };
+        let (indent, content) = {
+            let line = &self.lines[index];
+            (line.indent, line.content.clone())
+        };
+        if is_dash(&content) {
+            self.parse_sequence(indent, None)
+        } else if split_key(&content).is_some() {
+            self.parse_mapping(indent, None)
+        } else {
+            self.pos = index + 1;
+            let (text, span) = self.parse_plain_scalar(&content, indent)?;
+            Ok(Node::scalar(text, span))
+        }
+    }
+
+    /// Parse a block mapping at `indent`. `first` carries an entry
+    /// that rides on a sequence dash line, its content, number and
+    /// line index, so a sequence of mappings parses through the
+    /// same code as a standing mapping.
+    fn parse_mapping(
+        &mut self,
+        indent: usize,
+        first: Option<(String, usize, usize)>,
+    ) -> Result<Node, String> {
+        let mut entries: Vec<(String, Node)> = Vec::new();
+        let mut first = first;
+        let mut start: Option<usize> = None;
+        loop {
+            let (content, number, index) = if let Some(entry) = first.take() {
+                entry
+            } else {
+                self.skip_ignorable()?;
+                let Some(index) = self.peek()? else { break };
+                let line = &self.lines[index];
+                if line.indent < indent {
+                    break;
+                }
+                if line.indent > indent {
+                    return Err(format!("line {} is indented past its mapping", line.number));
+                }
+                if line.is_dash() {
+                    break;
+                }
+                self.pos = index + 1;
+                (line.content.clone(), line.number, index)
+            };
+            if start.is_none() {
+                start = Some(index);
+            }
+            let Some((key, rest)) = split_key(&content) else {
+                return Err(format!("line {number} is not a mapping entry"));
+            };
+            if entries.iter().any(|(name, _)| *name == key) {
+                return Err(format!("duplicate key {key} in one mapping"));
+            }
+            let value = self.parse_value(&rest, indent, number)?;
+            entries.push((key, value));
+        }
+        let span = start.map_or_else(String::new, |start| self.span_lines(start));
+        Ok(Node {
+            span,
+            kind: NodeKind::Map(entries),
+        })
+    }
+
+    /// Parse a block sequence at `indent`. `first` carries an item
+    /// that rides on an outer dash line, for a sequence of sequences.
+    fn parse_sequence(
+        &mut self,
+        indent: usize,
+        first: Option<(String, usize, usize)>,
+    ) -> Result<Node, String> {
+        let mut items: Vec<Node> = Vec::new();
+        let mut first = first;
+        let mut start: Option<usize> = None;
+        loop {
+            let (text, number, index) = if let Some(item) = first.take() {
+                item
+            } else {
+                self.skip_ignorable()?;
+                let Some(index) = self.peek()? else { break };
+                let line = &self.lines[index];
+                if line.indent < indent {
+                    break;
+                }
+                if line.indent > indent {
+                    return Err(format!(
+                        "line {} is indented past its sequence",
+                        line.number
+                    ));
+                }
+                if !line.is_dash() {
+                    break;
+                }
+                self.pos = index + 1;
+                (dash_text(&line.content).to_owned(), line.number, index)
+            };
+            if start.is_none() {
+                start = Some(index);
+            }
+            items.push(self.parse_sequence_item(&text, indent, number, index)?);
+        }
+        let span = start.map_or_else(String::new, |start| self.span_lines(start));
+        Ok(Node {
+            span,
+            kind: NodeKind::List(items),
+        })
+    }
+
+    /// Parse one sequence item from the text after its dash. A key
+    /// on the dash line opens a mapping item at the content column,
+    /// a dash opens a nested sequence there, and anything else is
+    /// an inline value or a block standing below the dash.
+    fn parse_sequence_item(
+        &mut self,
+        text: &str,
+        dash_indent: usize,
+        number: usize,
+        dash_index: usize,
+    ) -> Result<Node, String> {
+        let content_col = dash_indent + 2;
+        let text = text.trim();
+        if text.is_empty() || text.starts_with('#') {
+            if let Some(index) = self.peek()?
+                && self.lines[index].indent > dash_indent
+            {
+                return self.parse_block();
+            }
+            return Ok(Node::scalar(String::new(), String::new()));
+        }
+        if text.starts_with('|') || text.starts_with('>') {
+            return self.parse_block_scalar(text, dash_indent, number);
+        }
+        if is_dash(text) {
+            let inner = dash_text(text).to_owned();
+            return self.parse_sequence(content_col, Some((inner, number, dash_index)));
+        }
+        if split_key(text).is_some() {
+            return self.parse_mapping(content_col, Some((text.to_owned(), number, dash_index)));
+        }
+        self.parse_inline(text, dash_indent, number)
+    }
+
+    /// Parse the value of a mapping entry, from the text after its
+    /// key on the same line or from the block standing below it. A
+    /// sequence may stand at the key's own indent under its key,
+    /// as YAML allows.
+    fn parse_value(
+        &mut self,
+        rest: &str,
+        key_indent: usize,
+        number: usize,
+    ) -> Result<Node, String> {
+        let rest = rest.trim();
+        if rest.is_empty() || rest.starts_with('#') {
+            let Some(index) = self.peek()? else {
+                return Ok(Node::scalar(String::new(), String::new()));
+            };
+            let line = &self.lines[index];
+            if line.indent > key_indent {
+                let mut node = self.parse_block()?;
+                node.span = self.span_lines(index);
+                return Ok(node);
+            }
+            if line.indent == key_indent && line.is_dash() {
+                let mut node = self.parse_sequence(key_indent, None)?;
+                node.span = self.span_lines(index);
+                return Ok(node);
+            }
+            return Ok(Node::scalar(String::new(), String::new()));
+        }
+        if rest.starts_with('|') || rest.starts_with('>') {
+            return self.parse_block_scalar(rest, key_indent, number);
+        }
+        self.parse_inline(rest, key_indent, number)
+    }
+
+    /// Parse a value written on one line, a flow collection, a
+    /// quoted scalar that may run over following lines, or a plain
+    /// scalar with its continuation lines. Anchors, aliases and
+    /// tags are refused by name, as are non-empty flow mappings.
+    fn parse_inline(
+        &mut self,
+        text: &str,
+        cont_threshold: usize,
+        number: usize,
+    ) -> Result<Node, String> {
+        let text = text.trim();
+        let Some(first) = text.chars().next() else {
+            return Ok(Node::scalar(String::new(), String::new()));
+        };
+        match first {
+            '[' => flow_sequence(text, number),
+            '{' => {
+                let (head, _) = split_comment(text);
+                if head.trim() == "{}" {
+                    Ok(Node {
+                        span: "{}".to_owned(),
+                        kind: NodeKind::Map(Vec::new()),
+                    })
+                } else {
+                    Err(format!(
+                        "line {number} carries a flow mapping, which is outside the subset"
+                    ))
+                }
+            }
+            '"' | '\'' => self.parse_quoted(text, first, cont_threshold, number),
+            '&' => Err(format!(
+                "line {number} carries an anchor, which is outside the subset"
+            )),
+            '*' => Err(format!(
+                "line {number} carries an alias, which is outside the subset"
+            )),
+            '!' => Err(format!(
+                "line {number} carries a tag, which is outside the subset"
+            )),
+            '|' | '>' => Err(format!(
+                "line {number} carries a block scalar where a value on the line was expected"
+            )),
+            _ => {
+                let (value, span) = self.parse_plain_scalar(text, cont_threshold)?;
+                Ok(Node {
+                    span,
+                    kind: NodeKind::Scalar(value),
+                })
+            }
+        }
+    }
+
+    /// Parse a plain scalar, folding in its continuation lines as
+    /// YAML folds them. A following line folds in when it stands
+    /// deeper than the scalar's own threshold, with blank and
+    /// comment lines looked through, a single break folding to a
+    /// space and each blank line standing as one line break.
+    fn parse_plain_scalar(
+        &mut self,
+        first: &str,
+        cont_threshold: usize,
+    ) -> Result<(String, String), String> {
+        let (head, _) = split_comment(first);
+        let mut value = head.trim().to_owned();
+        let mut span = first.to_owned();
+        loop {
+            let mut probe = self.pos;
+            let mut blanks = 0usize;
+            while probe < self.lines.len() {
+                let line = &self.lines[probe];
+                if line.blank() {
+                    blanks += 1;
+                    probe += 1;
+                } else if line.comment() {
+                    probe += 1;
+                } else {
+                    break;
+                }
+            }
+            let Some(line) = self.lines.get(probe) else {
+                break;
+            };
+            check_indentation(line)?;
+            if line.indent <= cont_threshold {
+                break;
+            }
+            self.pos = probe + 1;
+            if blanks == 0 {
+                value.push(' ');
+            } else {
+                value.push_str(&"\n".repeat(blanks));
+            }
+            let (head, _) = split_comment(&line.content);
+            value.push_str(head.trim());
+            span.push('\n');
+            span.push_str(&line.raw);
+        }
+        Ok((value, span))
+    }
+
+    /// Parse a quoted scalar, consuming following lines until the
+    /// closing quote stands, because the released shape's own
+    /// examples write extension data as a quoted string over
+    /// several lines. Text after the closing quote other than a
+    /// comment is refused.
+    fn parse_quoted(
+        &mut self,
+        first: &str,
+        quote: char,
+        cont_threshold: usize,
+        number: usize,
+    ) -> Result<Node, String> {
+        let mut segments: Vec<String> = vec![first.to_owned()];
+        loop {
+            let joined = segments.join("\n");
+            if let Some((value, end)) = scan_quoted(&joined, quote, number)? {
+                let trailing = joined[end..].trim();
+                if !trailing.is_empty() && !trailing.starts_with('#') {
+                    return Err(format!("line {number} carries text after a quoted scalar"));
+                }
+                return Ok(Node {
+                    span: joined[..end].to_owned(),
+                    kind: NodeKind::Scalar(value),
+                });
+            }
+            let Some(line) = self.lines.get(self.pos) else {
+                return Err(format!(
+                    "line {number} carries a quoted scalar that never closes"
+                ));
+            };
+            if !line.blank() && line.indent < cont_threshold {
+                return Err(format!(
+                    "line {number} carries a quoted scalar that never closes"
+                ));
+            }
+            segments.push(line.raw.clone());
+            self.pos += 1;
+        }
+    }
+
+    /// Parse a block scalar under its indicator line. The content
+    /// lines are read raw, comment lines among them being content
+    /// here, and the block ends at the first line standing at or
+    /// outside the parent indent. Keep chomping and indentation
+    /// indicators are refused by name.
+    fn parse_block_scalar(
+        &mut self,
+        indicator: &str,
+        parent_indent: usize,
+        number: usize,
+    ) -> Result<Node, String> {
+        let folded = indicator.starts_with('>');
+        let rest = &indicator[1..];
+        let (strip, rest) = match rest.chars().next() {
+            Some('-') => (true, &rest[1..]),
+            Some('+') => {
+                return Err(format!(
+                    "line {number} carries keep chomping, which is outside the subset"
+                ));
+            }
+            _ => (false, rest),
+        };
+        if rest.chars().next().is_some_and(|ch| ch.is_ascii_digit()) {
+            return Err(format!(
+                "line {number} carries a block scalar indentation indicator, which is outside the subset"
+            ));
+        }
+        let rest = rest.trim();
+        if !rest.is_empty() && !rest.starts_with('#') {
+            return Err(format!(
+                "line {number} carries text after a block scalar indicator"
+            ));
+        }
+        let mut collected: Vec<String> = Vec::new();
+        let mut raw_lines: Vec<String> = Vec::new();
+        let mut block_indent: Option<usize> = None;
+        while self.pos < self.lines.len() {
+            let line = &self.lines[self.pos];
+            if line.blank() {
+                collected.push(String::new());
+                raw_lines.push(line.raw.clone());
+                self.pos += 1;
+                continue;
+            }
+            if line.indent <= parent_indent {
+                break;
+            }
+            let indent = *block_indent.get_or_insert(line.indent);
+            if line.indent < indent {
+                break;
+            }
+            collected.push(line.raw[indent..].to_owned());
+            raw_lines.push(line.raw.clone());
+            self.pos += 1;
+        }
+        while collected.last().is_some_and(String::is_empty) {
+            collected.pop();
+            raw_lines.pop();
+        }
+        let value = if folded {
+            fold_block_lines(&collected, strip)
+        } else {
+            literal_block(&collected, strip)
+        };
+        Ok(Node {
+            span: raw_lines.join("\n"),
+            kind: NodeKind::Scalar(value),
+        })
+    }
+}
+
+/// Whether a line's content opens a block sequence item.
+fn is_dash(content: &str) -> bool {
+    content == "-" || content.starts_with("- ")
+}
+
+/// The text after a sequence dash, empty for a bare dash.
+fn dash_text(content: &str) -> &str {
+    content.strip_prefix("- ").unwrap_or("")
+}
+
+/// Split a line at the comment a plain scalar may carry, the first
+/// hash standing at the start or after a space. Returns the text
+/// before the comment and the comment itself, if any.
+fn split_comment(text: &str) -> (&str, Option<&str>) {
+    let bytes = text.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] == b'#' && (index == 0 || bytes[index - 1] == b' ') {
+            return (&text[..index], Some(&text[index..]));
+        }
+    }
+    (text, None)
+}
+
+/// Split a mapping entry line into its key and the text after its
+/// colon, when the line is an entry. A quoted key is decoded, a
+/// plain key ends at the first colon followed by a space or the
+/// end of the line, and a comment before any colon means the line
+/// carries no entry at all.
+fn split_key(content: &str) -> Option<(String, String)> {
+    let content = content.trim_end();
+    let first = content.chars().next()?;
+    if first == '"' || first == '\'' {
+        let (key, end) = scan_quoted(content, first, 0).ok()??;
+        let rest = content[end..].strip_prefix(':')?;
+        if rest.is_empty() {
+            return Some((key, String::new()));
+        }
+        let rest = rest.strip_prefix(' ')?;
+        return Some((key, rest.to_owned()));
+    }
+    let bytes = content.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b':' if index + 1 == bytes.len() || bytes[index + 1] == b' ' => {
+                let key = content[..index].trim();
+                if key.is_empty() || key.starts_with('#') {
+                    return None;
+                }
+                let rest = if index + 1 == bytes.len() {
+                    ""
+                } else {
+                    &content[index + 2..]
+                };
+                return Some((key.to_owned(), rest.to_owned()));
+            }
+            b'#' if index > 0 && bytes[index - 1] == b' ' => return None,
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Scan a quoted scalar at the start of `text`. Returns the decoded
+/// value and the index just past the closing quote, `None` when the
+/// quote never closes in the text given, and an error when an
+/// escape names nothing the subset carries. Line breaks inside the
+/// scalar fold as YAML folds them before escapes resolve.
+fn scan_quoted(text: &str, quote: char, number: usize) -> Result<Option<(String, usize)>, String> {
+    let mut index = quote.len_utf8();
+    let bytes = text.as_bytes();
+    while index < bytes.len() {
+        let ch = text[index..].chars().next().expect("char boundary");
+        if quote == '"' && ch == '\\' {
+            let next = text[index + 1..].chars().next().map_or(0, char::len_utf8);
+            index += 1 + next;
+            continue;
+        }
+        if ch == quote {
+            if quote == '\'' && bytes.get(index + 1) == Some(&b'\'') {
+                index += 2;
+                continue;
+            }
+            let folded = fold_breaks(&text[quote.len_utf8()..index]);
+            let value = if quote == '\'' {
+                folded.replace("''", "'")
+            } else {
+                resolve_escapes(&folded, number)?
+            };
+            return Ok(Some((value, index + quote.len_utf8())));
+        }
+        index += ch.len_utf8();
+    }
+    Ok(None)
+}
+
+/// Fold the line breaks inside a quoted scalar as YAML folds them.
+/// A single break folds to a space, each further break stands as
+/// one line break, a leading break is free, trailing breaks fall
+/// away before the closing quote, and the whitespace around a
+/// break, the trailing spaces of one line and the indentation of
+/// the next, folds away with it.
+fn fold_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut breaks = 0usize;
+    let mut spaces = 0usize;
+    let mut started = false;
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                breaks += 1;
+                spaces = 0;
+            }
+            ' ' if breaks > 0 => {}
+            ' ' => {
+                spaces += 1;
+            }
+            _ => {
+                if breaks == 1 && started {
+                    out.push(' ');
+                } else if breaks > 1 {
+                    out.push_str(&"\n".repeat(breaks - 1));
+                } else if breaks == 0 {
+                    out.push_str(&" ".repeat(spaces));
+                }
+                breaks = 0;
+                spaces = 0;
+                started = true;
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Resolve the escapes of a double-quoted scalar, the common set
+/// and the hex forms. An escape outside the set is refused by name
+/// rather than guessed at.
+fn resolve_escapes(text: &str, number: usize) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            return Err(format!(
+                "line {number} carries a trailing backslash in a quoted scalar"
+            ));
+        };
+        match esc {
+            '0' => out.push('\0'),
+            'a' => out.push('\u{7}'),
+            'b' => out.push('\u{8}'),
+            't' | '\t' => out.push('\t'),
+            'n' => out.push('\n'),
+            'v' => out.push('\u{b}'),
+            'f' => out.push('\u{c}'),
+            'r' => out.push('\r'),
+            'e' => out.push('\u{1b}'),
+            '"' => out.push('"'),
+            '/' => out.push('/'),
+            '\\' => out.push('\\'),
+            ' ' => out.push(' '),
+            'x' | 'u' | 'U' => {
+                let digits = match esc {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
+                };
+                let mut value: u32 = 0;
+                for _ in 0..digits {
+                    let Some(digit_char) = chars.next() else {
+                        return Err(format!(
+                            "line {number} carries a short hex escape in a quoted scalar"
+                        ));
+                    };
+                    let Some(digit) = digit_char.to_digit(16) else {
+                        return Err(format!(
+                            "line {number} carries a hex escape with a non-hex digit"
+                        ));
+                    };
+                    value = value * 16 + digit;
+                }
+                let Some(decoded) = char::from_u32(value) else {
+                    return Err(format!(
+                        "line {number} carries an escape naming no character"
+                    ));
+                };
+                out.push(decoded);
+            }
+            other => {
+                return Err(format!(
+                    "line {number} carries the escape \\{other}, which is outside the subset"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The value of a folded block scalar's lines. Single breaks fold
+/// to spaces, blank lines stand as line breaks, and clip chomping
+/// adds the one trailing break strip chomping withholds.
+fn fold_block_lines(lines: &[String], strip: bool) -> String {
+    let mut out = String::new();
+    let mut breaks = 0usize;
+    let mut started = false;
+    for line in lines {
+        if line.is_empty() {
+            breaks += 1;
+            continue;
+        }
+        if started {
+            if breaks == 0 {
+                out.push(' ');
+            } else {
+                out.push_str(&"\n".repeat(breaks));
+            }
+        } else if breaks > 0 {
+            out.push_str(&"\n".repeat(breaks));
+        }
+        breaks = 0;
+        started = true;
+        out.push_str(line);
+    }
+    if !strip && started {
+        out.push('\n');
+    }
+    out
+}
+
+/// The value of a literal block scalar's lines, joined as written,
+/// with clip chomping's one trailing break.
+fn literal_block(lines: &[String], strip: bool) -> String {
+    let mut joined = lines.join("\n");
+    if !strip && !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Parse a flow sequence, the one flow collection the subset
+/// carries beyond the empty forms. Items are scalars or nested
+/// flow sequences, and a quoted scalar must close on the same
+/// line, flow style having no continuation lines in this subset.
+fn flow_sequence(text: &str, number: usize) -> Result<Node, String> {
+    let Some((inner, end)) = scan_flow(text) else {
+        return Err(format!(
+            "line {number} carries a flow sequence that never closes"
+        ));
+    };
+    let trailing = text[end..].trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return Err(format!("line {number} carries text after a flow sequence"));
+    }
+    let mut items = Vec::new();
+    for part in split_flow(inner) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        items.push(flow_value(part, number)?);
+    }
+    Ok(Node {
+        span: text[..end].to_owned(),
+        kind: NodeKind::List(items),
+    })
+}
+
+/// Find the extent of the flow collection opening at the start of
+/// `text`, honouring quoted scalars and nesting. Returns the inner
+/// text and the index just past the closing bracket, or `None`
+/// when the collection never closes on this line.
+fn scan_flow(text: &str) -> Option<(&str, usize)> {
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    let bytes = text.as_bytes();
+    while index < bytes.len() {
+        match bytes[index] {
+            b'[' | b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+                if depth == 0 {
+                    return Some((&text[1..index - 1], index));
+                }
+            }
+            b'"' | b'\'' => {
+                index = skip_flow_quoted(text, index)?;
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Split flow collection text at its top-level commas, honouring
+/// quoted scalars and nesting.
+fn split_flow(inner: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let bytes = inner.as_bytes();
+    while index < bytes.len() {
+        match bytes[index] {
+            b'[' | b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            b'"' | b'\'' => match skip_flow_quoted(inner, index) {
+                Some(next) => index = next,
+                None => index = bytes.len(),
+            },
+            b',' if depth == 0 => {
+                parts.push(&inner[start..index]);
+                index += 1;
+                start = index;
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    parts.push(&inner[start..]);
+    parts
+}
+
+/// Advance past the quoted scalar opening at `index`, honouring
+/// the doubled quote of the single form and the backslash escapes
+/// of the double form. Returns `None` when it never closes.
+fn skip_flow_quoted(text: &str, index: usize) -> Option<usize> {
+    let quote = text.as_bytes()[index];
+    let mut index = index + 1;
+    let bytes = text.as_bytes();
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if quote == b'"' => {
+                index += 2;
+            }
+            b'\'' if quote == b'\'' && bytes.get(index + 1) == Some(&b'\'') => {
+                index += 2;
+            }
+            ch if ch == quote => {
+                return Some(index + 1);
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+/// Parse one item of a flow sequence, a scalar or a nested flow
+/// sequence, under the same refusals as a standing inline value.
+fn flow_value(text: &str, number: usize) -> Result<Node, String> {
+    let text = text.trim();
+    let Some(first) = text.chars().next() else {
+        return Ok(Node::scalar(String::new(), String::new()));
+    };
+    match first {
+        '[' => flow_sequence(text, number),
+        '{' => {
+            if text == "{}" {
+                Ok(Node {
+                    span: "{}".to_owned(),
+                    kind: NodeKind::Map(Vec::new()),
+                })
+            } else {
+                Err(format!(
+                    "line {number} carries a flow mapping, which is outside the subset"
+                ))
+            }
+        }
+        '"' | '\'' => {
+            let Some((value, end)) = scan_quoted(text, first, number)? else {
+                return Err(format!(
+                    "line {number} carries a quoted scalar that never closes"
+                ));
+            };
+            if end != text.len() {
+                return Err(format!("line {number} carries text after a quoted scalar"));
+            }
+            Ok(Node {
+                span: text.to_owned(),
+                kind: NodeKind::Scalar(value),
+            })
+        }
+        '&' => Err(format!(
+            "line {number} carries an anchor, which is outside the subset"
+        )),
+        '*' => Err(format!(
+            "line {number} carries an alias, which is outside the subset"
+        )),
+        '!' => Err(format!(
+            "line {number} carries a tag, which is outside the subset"
+        )),
+        _ => {
+            let (head, _) = split_comment(text);
+            Ok(Node {
+                span: text.to_owned(),
+                kind: NodeKind::Scalar(head.trim().to_owned()),
+            })
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Shape dispatch, model extraction and carriage validation.
+//
+// Validation is structural carriage, not grading. The importer
+// checks what faithful rendering and the bundle's safety require,
+// and a document failing any check is refused whole. Expression
+// text is carried verbatim and never parsed or evaluated.
+// ---------------------------------------------------------------------
+
+/// The document shape, dispatched by shape first, which decides
+/// the governing version, the extension area and its data form,
+/// and the expression rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// The wrapped released shape, root `semantic_model` key.
+    Released,
+    /// The flat current shape, version 0.3.0.dev0.
+    Current,
+    /// The flat earlier shape, version 0.2.0.dev0.
+    EarlierFlat,
+}
+
+impl Shape {
+    /// The governing version recorded for the shape.
+    fn version(self) -> &'static str {
+        match self {
+            Shape::Released => "0.1.1",
+            Shape::Current => "0.3.0.dev0",
+            Shape::EarlierFlat => "0.2.0.dev0",
+        }
+    }
+
+    /// The extension area key the shape reads.
+    fn extension_key(self) -> &'static str {
+        match self {
+            Shape::Released | Shape::EarlierFlat => "custom_extensions",
+            Shape::Current => "nonportable_extensions",
+        }
+    }
+
+    /// Whether the shape carries extension data as an object
+    /// rather than as a JSON string.
+    fn object_data(self) -> bool {
+        matches!(self, Shape::Current)
+    }
+}
+
+/// A semantic model, extracted and validated.
+#[derive(Debug, Clone, PartialEq)]
+struct Model {
+    /// The model's name.
+    name: String,
+    /// The model's description, when the document gives one.
+    description: Option<String>,
+    /// The model's AI context, when the document gives one.
+    ai_context: Option<AiContext>,
+    /// The model's datasets, in document order.
+    datasets: Vec<Dataset>,
+    /// The model's relationships, in document order.
+    relationships: Vec<Relationship>,
+    /// The model's own metrics, in document order.
+    metrics: Vec<Metric>,
+    /// The model's extension entries, in document order.
+    extensions: Vec<Extension>,
+}
+
+/// One dataset of a model.
+#[derive(Debug, Clone, PartialEq)]
+struct Dataset {
+    /// The dataset's name.
+    name: String,
+    /// The dataset's source, as the document names it.
+    source: String,
+    /// The dataset's description, when given.
+    description: Option<String>,
+    /// The dataset's AI context, when given.
+    ai_context: Option<AiContext>,
+    /// The dataset's primary key field names.
+    primary_key: Vec<String>,
+    /// The dataset's unique keys, each a list of field names.
+    unique_keys: Vec<Vec<String>>,
+    /// The dataset's fields, in document order.
+    fields: Vec<Field>,
+    /// The dataset's metrics, in document order.
+    metrics: Vec<Metric>,
+    /// The dataset's extension entries, in document order.
+    extensions: Vec<Extension>,
+}
+
+/// One field of a dataset.
+#[derive(Debug, Clone, PartialEq)]
+struct Field {
+    /// The field's name.
+    name: String,
+    /// The field's expression.
+    expression: Expression,
+    /// The field's datatype, when given.
+    datatype: Option<String>,
+    /// The field's label, when given.
+    label: Option<String>,
+    /// The field's dimension, pre-rendered as one line of text,
+    /// when given.
+    dimension: Option<String>,
+    /// The field's description, when given.
+    description: Option<String>,
+    /// The field's AI context, when given.
+    ai_context: Option<AiContext>,
+    /// The field's extension entries, in document order.
+    extensions: Vec<Extension>,
+}
+
+/// One metric, dataset-scoped or model-scoped.
+#[derive(Debug, Clone, PartialEq)]
+struct Metric {
+    /// The metric's name.
+    name: String,
+    /// The metric's expression.
+    expression: Expression,
+    /// The metric's datatype, when given.
+    datatype: Option<String>,
+    /// The metric's description, when given.
+    description: Option<String>,
+    /// The metric's AI context, when given.
+    ai_context: Option<AiContext>,
+    /// The metric's extension entries, in document order.
+    extensions: Vec<Extension>,
+}
+
+/// One relationship between two datasets of a model.
+#[derive(Debug, Clone, PartialEq)]
+struct Relationship {
+    /// The relationship's name.
+    name: String,
+    /// The dataset the relationship runs from.
+    from: String,
+    /// The dataset the relationship runs to.
+    to: String,
+    /// The columns on the from dataset.
+    from_columns: Vec<String>,
+    /// The columns on the to dataset.
+    to_columns: Vec<String>,
+    /// The relationship's description, when given.
+    description: Option<String>,
+    /// The relationship's AI context, when given.
+    ai_context: Option<AiContext>,
+    /// The relationship's extension entries, in document order.
+    extensions: Vec<Extension>,
+}
+
+/// An expression, carried verbatim. The sql form and the dialect
+/// list are both optional at this level; the shape's rule, checked
+/// at extraction, requires the combination the shape allows.
+#[derive(Debug, Clone, PartialEq)]
+struct Expression {
+    /// The sql form, when the document gives one.
+    sql: Option<String>,
+    /// The dialect forms, dialect name and expression text, in
+    /// document order.
+    dialects: Vec<(String, String)>,
+}
+
+/// One extension entry. The data is not decoded; its exact source
+/// span is what renders, under the specification's preservation
+/// duty.
+#[derive(Debug, Clone, PartialEq)]
+struct Extension {
+    /// The vendor name.
+    vendor: String,
+    /// The exact source span of the entry's data value.
+    data_span: String,
+    /// Whether the data stands in the object form, which renders
+    /// in a fenced block, rather than the string form.
+    object_form: bool,
+}
+
+/// An AI context value, a plain string or a mapping whose values
+/// render generically.
+#[derive(Debug, Clone, PartialEq)]
+enum AiContext {
+    /// A plain string context.
+    Text(String),
+    /// A mapping context, entries in document order.
+    Entries(Vec<(String, AiValue)>),
+}
+
+/// One value inside an AI context mapping.
+#[derive(Debug, Clone, PartialEq)]
+enum AiValue {
+    /// A scalar value.
+    Text(String),
+    /// A list of scalars.
+    Items(Vec<String>),
+    /// Any other shape, rendered from its source span.
+    Raw(String),
+}
+
+/// The separator characters a name in the bundle cannot carry, the
+/// queue's own set.
+const SEPARATORS: [char; 7] = [
+    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+];
+
+/// Refuse a name carrying a separator character, because names
+/// render inside authored lines and print in command output.
+fn check_name(name: &str, what: &str) -> Result<(), String> {
+    if name.chars().any(|ch| SEPARATORS.contains(&ch)) {
+        return Err(format!(
+            "the {what} {name} carries a separator character, which a name in the bundle cannot carry"
+        ));
+    }
+    Ok(())
+}
+
+/// The entries of a node that must be a mapping.
+fn entries_of<'a>(node: &'a Node, what: &str) -> Result<&'a [(String, Node)], String> {
+    node.as_map()
+        .ok_or_else(|| format!("{what} is not a mapping"))
+}
+
+/// An optional string field of a mapping, refused when the value
+/// stands in any other shape.
+fn optional_text(
+    entries: &[(String, Node)],
+    key: &str,
+    what: &str,
+) -> Result<Option<String>, String> {
+    match child(entries, key) {
+        None => Ok(None),
+        Some(node) => match node.as_scalar() {
+            Some(text) => Ok(Some(text.to_owned())),
+            None => Err(format!("{what} carries a {key} that is not a string")),
+        },
+    }
+}
+
+/// A required non-empty string field of a mapping.
+fn required_text(entries: &[(String, Node)], key: &str, what: &str) -> Result<String, String> {
+    optional_text(entries, key, what)?
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("{what} carries no {key}"))
+}
+
+/// A list of strings, refused when the node is not a list or any
+/// entry is not a string.
+fn text_list(node: &Node, what: &str) -> Result<Vec<String>, String> {
+    let Some(items) = node.as_list() else {
+        return Err(format!("{what} is not a list"));
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_scalar()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("{what} carries an entry that is not a string"))
+        })
+        .collect()
+}
+
+/// An optional list of strings under a key.
+fn optional_text_list(
+    entries: &[(String, Node)],
+    key: &str,
+    what: &str,
+) -> Result<Vec<String>, String> {
+    match child(entries, key) {
+        None => Ok(Vec::new()),
+        Some(node) => text_list(node, what),
+    }
+}
+
+/// Parse a document into its shape and its models, dispatching by
+/// shape first and validating carriage as extraction proceeds.
+fn parse_osi_document(document: &str) -> Result<(Shape, Vec<Model>), String> {
+    let root = parse_yaml(document)?;
+    if root.as_map().is_none() {
+        return Err("the document's root is not a mapping".to_owned());
+    }
+    if let Some(models_node) = root.get("semantic_model") {
+        let shape = Shape::Released;
+        let Some(items) = models_node.as_list() else {
+            return Err("the document's semantic_model is not an array".to_owned());
+        };
+        if items.is_empty() {
+            return Err(
+                "the document's semantic_model array is empty, and an empty array carries no model"
+                    .to_owned(),
+            );
+        }
+        let mut models = Vec::new();
+        for item in items {
+            let model = extract_model(item, shape)?;
+            if models
+                .iter()
+                .any(|standing: &Model| standing.name == model.name)
+            {
+                return Err(format!(
+                    "the document carries two models named {}",
+                    model.name
+                ));
+            }
+            models.push(model);
+        }
+        return Ok((shape, models));
+    }
+    let Some(version_node) = root.get("version") else {
+        return Err("the flat document declares no version".to_owned());
+    };
+    let Some(version) = version_node.as_scalar() else {
+        return Err("the flat document declares a version that is not a string".to_owned());
+    };
+    let shape = match version {
+        "0.3.0.dev0" => Shape::Current,
+        "0.2.0.dev0" => Shape::EarlierFlat,
+        "0.1.1" => {
+            return Err(
+                "the document declares version 0.1.1 in the flat shape, and the released shape wraps its models in a semantic_model array"
+                    .to_owned(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "the document declares OSI version {other}, which this import does not carry"
+            ));
+        }
+    };
+    let model = extract_model(&root, shape)?;
+    Ok((shape, vec![model]))
+}
+
+/// Extract and validate one model from its node.
+fn extract_model(node: &Node, shape: Shape) -> Result<Model, String> {
+    let entries = entries_of(node, "a semantic model")?;
+    let name = required_text(entries, "name", "the semantic model")?;
+    check_name(&name, "model name")?;
+    let description =
+        optional_text(entries, "description", "the model")?.filter(|text| !text.is_empty());
+    let ai_context = extract_ai_context(entries, "the model")?;
+    let Some(datasets_node) = child(entries, "datasets") else {
+        return Err(format!("the model {name} carries no datasets"));
+    };
+    let Some(dataset_nodes) = datasets_node.as_list() else {
+        return Err(format!("the datasets of the model {name} are not a list"));
+    };
+    if dataset_nodes.is_empty() {
+        return Err(format!("the model {name} carries no datasets"));
+    }
+    let mut datasets = Vec::new();
+    for dataset_node in dataset_nodes {
+        datasets.push(extract_dataset(dataset_node, shape)?);
+    }
+    let mut relationships = Vec::new();
+    if let Some(node) = child(entries, "relationships") {
+        let Some(items) = node.as_list() else {
+            return Err(format!(
+                "the relationships of the model {name} are not a list"
+            ));
+        };
+        for item in items {
+            relationships.push(extract_relationship(item, shape)?);
+        }
+    }
+    let mut metrics = Vec::new();
+    if let Some(node) = child(entries, "metrics") {
+        let Some(items) = node.as_list() else {
+            return Err(format!("the metrics of the model {name} are not a list"));
+        };
+        for item in items {
+            metrics.push(extract_metric(item, shape, &format!("the model {name}"))?);
+        }
+    }
+    let extensions = extract_extensions(entries, shape, &format!("the model {name}"))?;
+    let model = Model {
+        name,
+        description,
+        ai_context,
+        datasets,
+        relationships,
+        metrics,
+        extensions,
+    };
+    validate_model(&model)?;
+    Ok(model)
+}
+
+/// Extract one dataset from its node.
+fn extract_dataset(node: &Node, shape: Shape) -> Result<Dataset, String> {
+    let entries = entries_of(node, "a dataset")?;
+    let name = required_text(entries, "name", "a dataset")?;
+    check_name(&name, "dataset name")?;
+    let owner = format!("dataset {name}");
+    let source = required_text(entries, "source", &owner)?;
+    let description = optional_text(entries, "description", &owner)?;
+    let ai_context = extract_ai_context(entries, &owner)?;
+    let primary_key = optional_text_list(entries, "primary_key", &owner)?;
+    for key in &primary_key {
+        check_name(key, "primary key entry")?;
+    }
+    let mut unique_keys = Vec::new();
+    if let Some(node) = child(entries, "unique_keys") {
+        let Some(groups) = node.as_list() else {
+            return Err(format!("the unique_keys of {owner} are not a list"));
+        };
+        for group in groups {
+            let keys = text_list(group, &format!("a unique key of {owner}"))?;
+            for key in &keys {
+                check_name(key, "unique key entry")?;
+            }
+            unique_keys.push(keys);
+        }
+    }
+    let mut fields = Vec::new();
+    if let Some(node) = child(entries, "fields") {
+        let Some(items) = node.as_list() else {
+            return Err(format!("the fields of {owner} are not a list"));
+        };
+        for item in items {
+            fields.push(extract_field(item, shape, &name)?);
+        }
+    }
+    let mut metrics = Vec::new();
+    if let Some(node) = child(entries, "metrics") {
+        let Some(items) = node.as_list() else {
+            return Err(format!("the metrics of {owner} are not a list"));
+        };
+        for item in items {
+            metrics.push(extract_metric(item, shape, &owner)?);
+        }
+    }
+    let extensions = extract_extensions(entries, shape, &owner)?;
+    Ok(Dataset {
+        name,
+        source,
+        description,
+        ai_context,
+        primary_key,
+        unique_keys,
+        fields,
+        metrics,
+        extensions,
+    })
+}
+
+/// Extract one field from its node.
+fn extract_field(node: &Node, shape: Shape, dataset_name: &str) -> Result<Field, String> {
+    let entries = entries_of(node, "a field")?;
+    let name = required_text(entries, "name", "a field")?;
+    check_name(&name, "field name")?;
+    let owner = format!("field {name} in dataset {dataset_name}");
+    let Some(expression_node) = child(entries, "expression") else {
+        return Err(format!("{owner} carries no expression"));
+    };
+    let expression = extract_expression(expression_node, shape, &owner)?;
+    let datatype = optional_text(entries, "datatype", &owner)?;
+    let label = optional_text(entries, "label", &owner)?;
+    let dimension = child(entries, "dimension").map(extract_dimension);
+    let description = optional_text(entries, "description", &owner)?;
+    let ai_context = extract_ai_context(entries, &owner)?;
+    let extensions = extract_extensions(entries, shape, &owner)?;
+    Ok(Field {
+        name,
+        expression,
+        datatype,
+        label,
+        dimension,
+        description,
+        ai_context,
+        extensions,
+    })
+}
+
+/// Extract one metric from its node. `owner` names the dataset or
+/// model the metric stands in, for refusal messages.
+fn extract_metric(node: &Node, shape: Shape, owner: &str) -> Result<Metric, String> {
+    let entries = entries_of(node, "a metric")?;
+    let name = required_text(entries, "name", "a metric")?;
+    check_name(&name, "metric name")?;
+    let metric_owner = format!("metric {name} in {owner}");
+    let Some(expression_node) = child(entries, "expression") else {
+        return Err(format!("{metric_owner} carries no expression"));
+    };
+    let expression = extract_expression(expression_node, shape, &metric_owner)?;
+    let datatype = optional_text(entries, "datatype", &metric_owner)?;
+    let description = optional_text(entries, "description", &metric_owner)?;
+    let ai_context = extract_ai_context(entries, &metric_owner)?;
+    let extensions = extract_extensions(entries, shape, &metric_owner)?;
+    Ok(Metric {
+        name,
+        expression,
+        datatype,
+        description,
+        ai_context,
+        extensions,
+    })
+}
+
+/// Extract one relationship from its node.
+fn extract_relationship(node: &Node, shape: Shape) -> Result<Relationship, String> {
+    let entries = entries_of(node, "a relationship")?;
+    let name = required_text(entries, "name", "a relationship")?;
+    check_name(&name, "relationship name")?;
+    let owner = format!("relationship {name}");
+    let from = required_text(entries, "from", &owner)?;
+    let to = required_text(entries, "to", &owner)?;
+    let from_columns = extract_columns(entries, "from_columns", &owner)?;
+    let to_columns = extract_columns(entries, "to_columns", &owner)?;
+    let description = optional_text(entries, "description", &owner)?;
+    let ai_context = extract_ai_context(entries, &owner)?;
+    let extensions = extract_extensions(entries, shape, &owner)?;
+    Ok(Relationship {
+        name,
+        from,
+        to,
+        from_columns,
+        to_columns,
+        description,
+        ai_context,
+        extensions,
+    })
+}
+
+/// Extract one required column array of a relationship, refused
+/// when absent, not a list of strings, or empty.
+fn extract_columns(
+    entries: &[(String, Node)],
+    key: &str,
+    owner: &str,
+) -> Result<Vec<String>, String> {
+    let Some(node) = child(entries, key) else {
+        return Err(format!("{owner} carries no {key}"));
+    };
+    let columns = text_list(node, &format!("the {key} of {owner}"))?;
+    if columns.is_empty() {
+        return Err(format!("{owner} carries no {key}"));
+    }
+    for column in &columns {
+        check_name(column, "column name")?;
+    }
+    Ok(columns)
+}
+
+/// Extract an expression, enforcing the shape's own rule, the
+/// current shape requiring a sql form or at least one dialect and
+/// the earlier shapes requiring at least one dialect entry
+/// carrying its dialect and expression keys. The text is carried
+/// verbatim and never parsed.
+fn extract_expression(node: &Node, shape: Shape, owner: &str) -> Result<Expression, String> {
+    let what = format!("the expression of {owner}");
+    let entries = entries_of(node, &what)?;
+    let sql = optional_text(entries, "sql", &what)?;
+    let mut dialects = Vec::new();
+    if let Some(node) = child(entries, "dialects") {
+        let Some(items) = node.as_list() else {
+            return Err(format!("the dialects of {what} are not a list"));
+        };
+        for item in items {
+            let item_entries = entries_of(item, "a dialect entry")?;
+            let dialect = required_text(item_entries, "dialect", "a dialect entry")?;
+            check_name(&dialect, "dialect name")?;
+            let text = required_text(item_entries, "expression", "a dialect entry")?;
+            dialects.push((dialect, text));
+        }
+    }
+    match shape {
+        Shape::Current => {
+            if sql.is_none() && dialects.is_empty() {
+                return Err(format!("{what} carries neither a sql form nor any dialect"));
+            }
+        }
+        Shape::Released | Shape::EarlierFlat => {
+            if dialects.is_empty() {
+                return Err(format!(
+                    "{what} carries no dialect entry, and this shape writes expressions as dialect lists"
+                ));
+            }
+        }
+    }
+    Ok(Expression { sql, dialects })
+}
+
+/// Extract an AI context from its key in a mapping, a plain string
+/// or a mapping whose values render generically. Keys are names
+/// for rendering purposes and pass the separator check.
+fn extract_ai_context(
+    entries: &[(String, Node)],
+    owner: &str,
+) -> Result<Option<AiContext>, String> {
+    let Some(node) = child(entries, "ai_context") else {
+        return Ok(None);
+    };
+    match &node.kind {
+        NodeKind::Scalar(text) => Ok(Some(AiContext::Text(text.clone()))),
+        NodeKind::Map(entries) => {
+            let mut out = Vec::new();
+            for (key, value) in entries {
+                check_name(key, "ai_context key")?;
+                let value = match &value.kind {
+                    NodeKind::Scalar(text) => AiValue::Text(text.clone()),
+                    NodeKind::List(items) => extract_ai_items(items, value),
+                    NodeKind::Map(_) => AiValue::Raw(value.span.clone()),
+                };
+                out.push((key.clone(), value));
+            }
+            Ok(Some(AiContext::Entries(out)))
+        }
+        NodeKind::List(_) => Err(format!(
+            "{owner} carries an ai_context that is neither a string nor a mapping"
+        )),
+    }
+}
+
+/// An AI context list value, its items when every item is a
+/// scalar and its source span otherwise.
+fn extract_ai_items(items: &[Node], node: &Node) -> AiValue {
+    let mut texts = Vec::new();
+    for item in items {
+        match item.as_scalar() {
+            Some(text) => texts.push(text.to_owned()),
+            None => return AiValue::Raw(node.span.clone()),
+        }
+    }
+    AiValue::Items(texts)
+}
+
+/// Render a dimension value as one line of text, its scalar
+/// entries as key and value pairs and any other shape as its
+/// source span, which the labelled rendering then quotes when it
+/// carries line breaks.
+fn extract_dimension(node: &Node) -> String {
+    match &node.kind {
+        NodeKind::Scalar(text) => text.clone(),
+        NodeKind::Map(entries) => {
+            let mut parts = Vec::new();
+            for (key, value) in entries {
+                match value.as_scalar() {
+                    Some(text) => parts.push(format!("`{key}` {text}")),
+                    None => return node.span.clone(),
+                }
+            }
+            parts.join(", ")
+        }
+        NodeKind::List(_) => node.span.clone(),
+    }
+}
+
+/// Extract the extension entries of one mapping, under the
+/// shape's area key, checking the data stands in the shape's own
+/// form. The data itself is never decoded; its span is carried.
+fn extract_extensions(
+    entries: &[(String, Node)],
+    shape: Shape,
+    owner: &str,
+) -> Result<Vec<Extension>, String> {
+    let Some(node) = child(entries, shape.extension_key()) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = node.as_list() else {
+        return Err(format!("the extension area of {owner} is not a list"));
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let item_entries = entries_of(item, "an extension entry")?;
+        let vendor = required_text(item_entries, "vendor_name", "an extension entry")?;
+        check_name(&vendor, "extension vendor")?;
+        let Some(data) = child(item_entries, "data") else {
+            return Err(format!(
+                "the extension entry of vendor {vendor} carries no data"
+            ));
+        };
+        if shape.object_data() {
+            if data.as_map().is_none() {
+                return Err(format!(
+                    "the extension data of vendor {vendor} is not an object, and this shape carries extension data as an object"
+                ));
+            }
+        } else if data.as_scalar().is_none() {
+            return Err(format!(
+                "the extension data of vendor {vendor} is not a string, and this shape carries extension data as a JSON string"
+            ));
+        }
+        out.push(Extension {
+            vendor,
+            data_span: data.span.clone(),
+            object_form: shape.object_data(),
+        });
+    }
+    Ok(out)
+}
+
+/// The cross-checks extraction cannot make locally, dataset name
+/// uniqueness, field and key integrity within a dataset, and
+/// relationship endpoints among the model's datasets.
+fn validate_model(model: &Model) -> Result<(), String> {
+    for (index, dataset) in model.datasets.iter().enumerate() {
+        if model.datasets[..index]
+            .iter()
+            .any(|standing| standing.name == dataset.name)
+        {
+            return Err(format!(
+                "the model {} carries two datasets named {}",
+                model.name, dataset.name
+            ));
+        }
+        validate_dataset(dataset)?;
+    }
+    for relationship in &model.relationships {
+        for endpoint in [&relationship.from, &relationship.to] {
+            if !model
+                .datasets
+                .iter()
+                .any(|dataset| &dataset.name == endpoint)
+            {
+                return Err(format!(
+                    "relationship {} names the dataset {endpoint}, which the model {} does not carry",
+                    relationship.name, model.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The within-dataset cross-checks, field name uniqueness, the
+/// field and metric name separation, and keys naming fields the
+/// dataset declares.
+fn validate_dataset(dataset: &Dataset) -> Result<(), String> {
+    for (index, field) in dataset.fields.iter().enumerate() {
+        if dataset.fields[..index]
+            .iter()
+            .any(|standing| standing.name == field.name)
+        {
+            return Err(format!(
+                "dataset {} carries two fields named {}",
+                dataset.name, field.name
+            ));
+        }
+        if dataset
+            .metrics
+            .iter()
+            .any(|metric| metric.name == field.name)
+        {
+            return Err(format!(
+                "dataset {} carries a field and a metric both named {}",
+                dataset.name, field.name
+            ));
+        }
+    }
+    let declared = |name: &str| dataset.fields.iter().any(|field| field.name == name);
+    for key in &dataset.primary_key {
+        if !declared(key) {
+            return Err(format!(
+                "the primary key of dataset {} names {key}, which the dataset does not declare",
+                dataset.name
+            ));
+        }
+    }
+    for group in &dataset.unique_keys {
+        for key in group {
+            if !declared(key) {
+                return Err(format!(
+                    "a unique key of dataset {} names {key}, which the dataset does not declare",
+                    dataset.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Rendering.
+//
+// The rendering is deterministic and in document order. Every
+// heading is an authored constant, every document name renders in
+// backticks inside an authored list line, and every other
+// document-derived string renders through the neutralization rule,
+// inline inside authored structure when it is a single line and
+// blockquoted in full when it carries line breaks.
+// ---------------------------------------------------------------------
+
+/// The concept's frontmatter, the import's own entries in the
+/// profile's shapes, with any preserved unknown-key blocks
+/// standing after them in their standing order.
+fn render_frontmatter(
+    model: &Model,
+    shape: Shape,
+    origin: &str,
+    at: &str,
+    stored_rel: &str,
+    preserved: &[String],
+) -> String {
+    let description = model.description.clone().unwrap_or_else(|| {
+        format!(
+            "Semantic model {}, an OSI import under governing version {}",
+            model.name,
+            shape.version()
+        )
+    });
+    let mut out = format!(
+        "---\ntype: Curated Memory\ntitle: {}\ndescription: {}\ngenerated: {{ by: \"process:{PROFILE_NAME}\", at: \"{}\" }}\nsources:\n  - id: osi-document\n    resource: {}\n    title: OSI document imported into this concept\nx-looseleaf-osi-version: {}\nx-looseleaf-osi-model: {}\nx-looseleaf-osi-source: {}\n",
+        render_scalar(&model.name),
+        render_scalar(&description),
+        escape_quoted(at),
+        render_scalar(stored_rel),
+        render_scalar(shape.version()),
+        render_scalar(&model.name),
+        render_scalar(origin),
+    );
+    for block in preserved {
+        out.push_str(block);
+        out.push('\n');
+    }
+    out.push_str("---\n");
+    out
+}
+
+/// The body as it stands in the written file, the blank line after
+/// the frontmatter fence included, so the re-import's edit check
+/// compares the same bytes the writer wrote.
+fn body_in_file(model: &Model, shape: Shape, stored_rel: &str) -> String {
+    format!("\n{}", render_body(model, shape.version(), stored_rel))
+}
+
+/// Render one model's body, faithfully and in document order.
+fn render_body(model: &Model, version: &str, stored_rel: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("# Imported semantic model".to_owned());
+    lines.push(String::new());
+    lines.push(format!("- Model: `{}`", model.name));
+    lines.push(format!("- Governing OSI version: {version}"));
+    lines.push(format!("- Stored document: `{stored_rel}`"));
+    if let Some(description) = &model.description {
+        lines.push(String::new());
+        push_text(&mut lines, description);
+    }
+    if let Some(context) = &model.ai_context {
+        lines.push(String::new());
+        lines.push("## AI context".to_owned());
+        lines.push(String::new());
+        render_ai_context(&mut lines, context);
+    }
+    lines.push(String::new());
+    lines.push("## Datasets".to_owned());
+    for dataset in &model.datasets {
+        render_dataset(&mut lines, dataset);
+    }
+    if !model.relationships.is_empty() {
+        lines.push(String::new());
+        lines.push("## Relationships".to_owned());
+        for relationship in &model.relationships {
+            render_relationship(&mut lines, relationship);
+        }
+    }
+    if !model.metrics.is_empty() {
+        lines.push(String::new());
+        lines.push("## Metrics".to_owned());
+        for metric in &model.metrics {
+            render_metric(&mut lines, metric, "### Metric");
+        }
+    }
+    if !model.extensions.is_empty() {
+        lines.push(String::new());
+        lines.push("## Extensions".to_owned());
+        for extension in &model.extensions {
+            render_extension(&mut lines, extension);
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Render one dataset under its authored heading.
+fn render_dataset(lines: &mut Vec<String>, dataset: &Dataset) {
+    lines.push(String::new());
+    lines.push("### Dataset".to_owned());
+    lines.push(String::new());
+    lines.push(format!("- Name: `{}`", dataset.name));
+    lines.push(format!("- Source: `{}`", dataset.source));
+    if !dataset.primary_key.is_empty() {
+        lines.push(format!(
+            "- Primary key: {}",
+            backticked(&dataset.primary_key)
+        ));
+    }
+    if !dataset.unique_keys.is_empty() {
+        let keys: Vec<String> = dataset
+            .unique_keys
+            .iter()
+            .map(|key| backticked(key))
+            .collect();
+        lines.push(format!("- Unique keys: {}", keys.join("; ")));
+    }
+    if let Some(description) = &dataset.description {
+        push_labelled(lines, "- Description:", description);
+    }
+    if let Some(context) = &dataset.ai_context {
+        render_ai_context(lines, context);
+    }
+    if !dataset.fields.is_empty() {
+        lines.push(String::new());
+        lines.push("#### Fields".to_owned());
+        for field in &dataset.fields {
+            render_field(lines, field);
+        }
+    }
+    if !dataset.metrics.is_empty() {
+        lines.push(String::new());
+        lines.push("#### Metrics".to_owned());
+        for metric in &dataset.metrics {
+            render_metric(lines, metric, "##### Metric");
+        }
+    }
+    if !dataset.extensions.is_empty() {
+        lines.push(String::new());
+        lines.push("#### Extensions".to_owned());
+        for extension in &dataset.extensions {
+            render_extension(lines, extension);
+        }
+    }
+}
+
+/// Render one field under its authored heading.
+fn render_field(lines: &mut Vec<String>, field: &Field) {
+    lines.push(String::new());
+    lines.push("##### Field".to_owned());
+    lines.push(String::new());
+    lines.push(format!("- Name: `{}`", field.name));
+    render_expression(lines, &field.expression);
+    if let Some(datatype) = &field.datatype {
+        push_labelled(lines, "- Datatype:", datatype);
+    }
+    if let Some(label) = &field.label {
+        push_labelled(lines, "- Label:", label);
+    }
+    if let Some(dimension) = &field.dimension {
+        push_labelled(lines, "- Dimension:", dimension);
+    }
+    if let Some(description) = &field.description {
+        push_labelled(lines, "- Description:", description);
+    }
+    if let Some(context) = &field.ai_context {
+        render_ai_context(lines, context);
+    }
+    for extension in &field.extensions {
+        render_extension(lines, extension);
+    }
+}
+
+/// Render one metric under its authored heading, at the level its
+/// section stands at.
+fn render_metric(lines: &mut Vec<String>, metric: &Metric, heading: &str) {
+    lines.push(String::new());
+    lines.push(heading.to_owned());
+    lines.push(String::new());
+    lines.push(format!("- Name: `{}`", metric.name));
+    render_expression(lines, &metric.expression);
+    if let Some(datatype) = &metric.datatype {
+        push_labelled(lines, "- Datatype:", datatype);
+    }
+    if let Some(description) = &metric.description {
+        push_labelled(lines, "- Description:", description);
+    }
+    if let Some(context) = &metric.ai_context {
+        render_ai_context(lines, context);
+    }
+    for extension in &metric.extensions {
+        render_extension(lines, extension);
+    }
+}
+
+/// Render one relationship under its authored heading.
+fn render_relationship(lines: &mut Vec<String>, relationship: &Relationship) {
+    lines.push(String::new());
+    lines.push("### Relationship".to_owned());
+    lines.push(String::new());
+    lines.push(format!("- Name: `{}`", relationship.name));
+    lines.push(format!(
+        "- From: `{}`, columns {}",
+        relationship.from,
+        backticked(&relationship.from_columns)
+    ));
+    lines.push(format!(
+        "- To: `{}`, columns {}",
+        relationship.to,
+        backticked(&relationship.to_columns)
+    ));
+    if let Some(description) = &relationship.description {
+        push_labelled(lines, "- Description:", description);
+    }
+    if let Some(context) = &relationship.ai_context {
+        render_ai_context(lines, context);
+    }
+    for extension in &relationship.extensions {
+        render_extension(lines, extension);
+    }
+}
+
+/// Render an expression, its sql form and each dialect form, each
+/// text carried verbatim.
+fn render_expression(lines: &mut Vec<String>, expression: &Expression) {
+    if let Some(sql) = &expression.sql {
+        push_code(lines, "- Expression (sql):", sql);
+    }
+    for (dialect, text) in &expression.dialects {
+        push_code(lines, &format!("- Expression (dialect {dialect}):"), text);
+    }
+}
+
+/// Render one extension entry. Its data renders verbatim, the
+/// object form as its exact source span inside a fenced block and
+/// the string form as written, and the fence stands blockquoted
+/// because the claim scanner reads fences as ordinary lines.
+fn render_extension(lines: &mut Vec<String>, extension: &Extension) {
+    lines.push("- Extension:".to_owned());
+    lines.push(format!("  - Vendor: `{}`", extension.vendor));
+    if extension.object_form || extension.data_span.contains('\n') {
+        lines.push("  - Data:".to_owned());
+        push_fence(lines, &extension.data_span);
+    } else {
+        lines.push(format!("  - Data: {}", extension.data_span));
+    }
+}
+
+/// Render an AI context, a string as one labelled line and a
+/// mapping as labelled entries under an authored line.
+fn render_ai_context(lines: &mut Vec<String>, context: &AiContext) {
+    match context {
+        AiContext::Text(text) => push_labelled(lines, "- AI context:", text),
+        AiContext::Entries(entries) => {
+            lines.push("- AI context:".to_owned());
+            for (key, value) in entries {
+                let label = format!("  - `{key}`:");
+                match value {
+                    AiValue::Text(text) => push_labelled(lines, &label, text),
+                    AiValue::Items(items) => {
+                        if items.iter().all(|item| !needs_quote(item)) {
+                            let joined = items
+                                .iter()
+                                .map(|item| format!("`{item}`"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            lines.push(format!("{label} {joined}"));
+                        } else {
+                            lines.push(label);
+                            for item in items {
+                                push_quoted(lines, item);
+                            }
+                        }
+                    }
+                    AiValue::Raw(span) => {
+                        lines.push(label);
+                        push_fence(lines, span);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Join names as backticked items in one authored line.
+fn backticked(names: &[String]) -> String {
+    names
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether a document-derived string must render blockquoted,
+/// because it carries line breaks or its first line could stand
+/// as a heading, a list item or a fence if it opened a body line.
+fn needs_quote(text: &str) -> bool {
+    text.contains('\n')
+        || text.contains('\r')
+        || text.starts_with('#')
+        || text.starts_with("- ")
+        || text.starts_with("```")
+        || text.starts_with('>')
+}
+
+/// Render a string as a standalone paragraph, blockquoted when
+/// the neutralization rule requires it.
+fn push_text(lines: &mut Vec<String>, text: &str) {
+    if needs_quote(text) {
+        push_quoted(lines, text);
+    } else {
+        lines.push(text.to_owned());
+    }
+}
+
+/// Render a string after an authored label, inline when it is a
+/// single line and blockquoted under the label when it is not.
+fn push_labelled(lines: &mut Vec<String>, label: &str, text: &str) {
+    if needs_quote(text) {
+        lines.push(label.to_owned());
+        push_quoted(lines, text);
+    } else {
+        lines.push(format!("{label} {text}"));
+    }
+}
+
+/// Render an expression text after an authored label, in backticks
+/// when it is a single line and blockquoted under the label when
+/// it is not.
+fn push_code(lines: &mut Vec<String>, label: &str, text: &str) {
+    if needs_quote(text) {
+        lines.push(label.to_owned());
+        push_quoted(lines, text);
+    } else {
+        lines.push(format!("{label} `{text}`"));
+    }
+}
+
+/// Render a verbatim span inside a fenced block, the whole block
+/// blockquoted line by line, because the claim scanner reads
+/// fences as ordinary lines and only the quotation prefix keeps a
+/// document line from standing at the start of a body line.
+fn push_fence(lines: &mut Vec<String>, span: &str) {
+    lines.push("> ```".to_owned());
+    push_quoted(lines, span);
+    lines.push("> ```".to_owned());
+}
+
+/// Render a string blockquoted in full, each of its lines prefixed
+/// as a quotation, the neutralization rule's one move.
+fn push_quoted(lines: &mut Vec<String>, text: &str) {
+    for line in text.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            lines.push(">".to_owned());
+        } else {
+            lines.push(format!("> {line}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_yaml, slug_of};
+
+    #[test]
+    fn slug_derivation_collapses_and_trims() {
+        assert_eq!(slug_of("scott_model"), "scott-model");
+        assert_eq!(slug_of("Sales  Data!"), "sales-data");
+        assert_eq!(slug_of("ecommerce_analytics"), "ecommerce-analytics");
+        assert_eq!(slug_of("!!!"), "");
+        assert_eq!(slug_of("Index"), "index");
+    }
+
+    #[test]
+    fn block_scalars_carry_literal_folded_and_strip_forms() {
+        let node = parse_yaml("a: |\n  one\n  two\nb: |-\n  three\nc: >\n  four\n  five\n")
+            .expect("block scalars parse");
+        let entries = node.as_map().expect("root is a mapping");
+        assert_eq!(entries[0].1.as_scalar(), Some("one\ntwo\n"));
+        assert_eq!(entries[1].1.as_scalar(), Some("three"));
+        assert_eq!(entries[2].1.as_scalar(), Some("four five\n"));
+    }
+
+    #[test]
+    fn plain_scalars_fold_their_continuations() {
+        let node = parse_yaml("a: one\n  two\n\n  three\nb: 2\n").expect("document parses");
+        let entries = node.as_map().expect("root is a mapping");
+        assert_eq!(entries[0].1.as_scalar(), Some("one two\nthree"));
+        assert_eq!(entries[1].1.as_scalar(), Some("2"));
+    }
+
+    #[test]
+    fn quoted_scalars_span_lines_and_resolve_escapes() {
+        let node =
+            parse_yaml("a: '{\n  \"x\": 1\n}'\nb: \"tab\\there\"\n").expect("document parses");
+        let entries = node.as_map().expect("root is a mapping");
+        assert_eq!(entries[0].1.as_scalar(), Some("{ \"x\": 1 }"));
+        assert_eq!(entries[1].1.as_scalar(), Some("tab\there"));
+        assert_eq!(entries[0].1.span, "'{\n  \"x\": 1\n}'");
+    }
+
+    #[test]
+    fn flow_sequences_and_empty_collections_parse() {
+        let node = parse_yaml("a: [x, y z, 'q, r']\nb: []\nc: {}\n").expect("document parses");
+        let entries = node.as_map().expect("root is a mapping");
+        let items = entries[0].1.as_list().expect("a flow list");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[1].as_scalar(), Some("y z"));
+        assert_eq!(items[2].as_scalar(), Some("q, r"));
+        assert_eq!(entries[1].1.as_list().expect("an empty list").len(), 0);
+        assert_eq!(entries[2].1.as_map().expect("an empty map").len(), 0);
+    }
+
+    #[test]
+    fn sequences_of_mappings_parse_at_the_content_column() {
+        let node = parse_yaml("items:\n  - name: one\n    size: 2\n  - name: two\n")
+            .expect("document parses");
+        let items = node
+            .get("items")
+            .and_then(super::Node::as_list)
+            .expect("items list");
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].get("size").and_then(super::Node::as_scalar),
+            Some("2")
+        );
+        assert_eq!(
+            items[1].get("name").and_then(super::Node::as_scalar),
+            Some("two")
+        );
+    }
+
+    #[test]
+    fn the_subset_refusals_name_their_constructs() {
+        let cases: [(&str, &str); 7] = [
+            ("a: &anchor 1\n", "anchor"),
+            ("a: *alias\n", "alias"),
+            ("a: !tag 1\n", "tag"),
+            ("a: {b: 1}\n", "flow mapping"),
+            ("a: 1\na: 2\n", "duplicate key a"),
+            ("a: |+\n  x\n", "keep chomping"),
+            ("a: 1\n---\nb: 2\n", "multi-document"),
+        ];
+        for (document, phrase) in cases {
+            let error = parse_yaml(document).expect_err("the document is refused");
+            assert!(
+                error.contains(phrase),
+                "the refusal for {document:?} names {phrase}, got: {error}"
+            );
+        }
+        assert!(matches!(
+            parse_yaml("a: [1, 2\n").expect_err("unclosed flow"),
+            error if error.contains("never closes")
+        ));
+    }
+}
