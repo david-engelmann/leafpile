@@ -2112,7 +2112,7 @@ fn ontology_prefix_iris_carry_no_separator_characters() {
 fn a_document_carrying_both_root_families_refuses() {
     let dir = copy("both-roots");
     let before = bundle_files(&dir);
-    let document = format!("{DOC_030}\nontology:\n  - concept: Entity\n    type: EntityType\n");
+    let document = format!("{DOC_011}\nontology:\n  - concept: Entity\n    type: EntityType\n");
     let error = import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error
