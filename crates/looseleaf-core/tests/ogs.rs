@@ -194,7 +194,7 @@ fn a_full_json_document_imports_into_a_curated_concept() {
     let dir = copy("full-json");
     let before = check_bundle(&dir);
     assert!(before.passed(), "the clean fixture checks clean");
-    let outcomes = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].name, "test-ontology");
     assert_eq!(outcomes[0].path, "curated/test-ontology.md");
@@ -282,7 +282,7 @@ fn a_full_json_document_imports_into_a_curated_concept() {
 fn a_yaml_document_imports_under_the_earlier_schema() {
     let dir = copy("yaml-100");
     let outcomes =
-        import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE).expect("the import lands");
+        import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes[0].name, "movies");
     assert_eq!(outcomes[0].path, "curated/movies.md");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
@@ -319,8 +319,8 @@ fn a_yaml_document_imports_under_the_earlier_schema() {
 #[test]
 fn a_minimal_document_imports_with_the_derived_fill() {
     let dir = copy("mini");
-    let outcomes =
-        import_ogs(&dir, DOC_JSON_MINI, "models/mini.json", AT_ONE).expect("the import lands");
+    let outcomes = import_ogs(&dir, DOC_JSON_MINI, "models/mini.json", AT_ONE, None)
+        .expect("the import lands");
     assert_eq!(outcomes[0].path, "curated/mini.md");
     let concept = read(&dir, "curated/mini.md");
     assert!(concept.contains("title: mini"));
@@ -369,7 +369,8 @@ fn json_reader_refusals_name_their_construct_and_write_nothing() {
     for (index, (document, phrase)) in cases.iter().enumerate() {
         let dir = copy(&format!("json-refusal-{index}"));
         let before = bundle_files(&dir);
-        let error = import_ogs(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+        let error =
+            import_ogs(&dir, document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
         assert!(
             error.to_string().contains(phrase),
             "expected {phrase:?} in the refusal of {document}, got: {error}"
@@ -464,7 +465,8 @@ fn validation_refusals_name_their_rule_and_write_nothing() {
     for (index, (document, phrase)) in cases.iter().enumerate() {
         let dir = copy(&format!("validation-{index}"));
         let before = bundle_files(&dir);
-        let error = import_ogs(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+        let error =
+            import_ogs(&dir, document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
         assert!(
             error.to_string().contains(phrase),
             "expected {phrase:?} in the refusal of {document}, got: {error}"
@@ -517,7 +519,8 @@ fn checkpoint_refusals_name_their_rule_and_write_nothing() {
     for (index, (document, phrase)) in cases.iter().enumerate() {
         let dir = copy(&format!("checkpoint-{index}"));
         let before = bundle_files(&dir);
-        let error = import_ogs(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+        let error =
+            import_ogs(&dir, document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
         assert!(
             error.to_string().contains(phrase),
             "expected {phrase:?} in the refusal of {document}, got: {error}"
@@ -584,7 +587,8 @@ fn data_source_refusals_name_their_rule_and_write_nothing() {
     for (index, (document, phrase)) in cases.iter().enumerate() {
         let dir = copy(&format!("data-source-{index}"));
         let before = bundle_files(&dir);
-        let error = import_ogs(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+        let error =
+            import_ogs(&dir, document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
         assert!(
             error.to_string().contains(phrase),
             "expected {phrase:?} in the refusal of {document}, got: {error}"
@@ -622,7 +626,8 @@ fn relationship_end_refusals_name_their_rule_and_write_nothing() {
     for (index, (document, phrase)) in cases.iter().enumerate() {
         let dir = copy(&format!("relationship-end-{index}"));
         let before = bundle_files(&dir);
-        let error = import_ogs(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+        let error =
+            import_ogs(&dir, document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
         assert!(
             error.to_string().contains(phrase),
             "expected {phrase:?} in the refusal of {document}, got: {error}"
@@ -634,10 +639,11 @@ fn relationship_end_refusals_name_their_rule_and_write_nothing() {
 #[test]
 fn the_same_document_at_a_later_time_is_a_no_op() {
     let dir = copy("no-op");
-    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE).expect("the import lands");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, None).expect("the import lands");
     let concept = read(&dir, "curated/test-ontology.md");
     let stored = fs::read(dir.join("curated/test-ontology.ogs.json")).expect("the stored copy");
-    let outcomes = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO).expect("the re-import runs");
+    let outcomes =
+        import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, None).expect("the re-import runs");
     assert_eq!(outcomes[0].outcome, ImportOutcome::AlreadyImported);
     assert_eq!(
         read(&dir, "curated/test-ontology.md"),
@@ -657,7 +663,7 @@ fn the_same_document_at_a_later_time_is_a_no_op() {
 #[test]
 fn a_changed_reimport_drops_its_stamps_and_keeps_unknown_keys() {
     let dir = copy("reimport");
-    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE).expect("the import lands");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, None).expect("the import lands");
     let rel = "curated/test-ontology.md";
     stamp_verified(&dir, rel, "process:looseleaf-synthesis", AT_ONE).expect("stamp verified");
     let text = read(&dir, rel);
@@ -676,7 +682,7 @@ fn a_changed_reimport_drops_its_stamps_and_keeps_unknown_keys() {
         "An ontology for the tests",
         "An ontology for the tests, revised",
     );
-    let outcomes = import_ogs(&dir, &changed, ORIGIN, AT_TWO).expect("the re-import lands");
+    let outcomes = import_ogs(&dir, &changed, ORIGIN, AT_TWO, None).expect("the re-import lands");
     assert_eq!(
         outcomes[0].outcome,
         ImportOutcome::Reimported {
@@ -716,7 +722,7 @@ fn a_changed_reimport_drops_its_stamps_and_keeps_unknown_keys() {
 #[test]
 fn deprecation_refuses_on_both_reimport_paths() {
     let dir = copy("deprecated");
-    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE).expect("the import lands");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, None).expect("the import lands");
     deprecate_concept(
         &dir,
         "curated/test-ontology.md",
@@ -724,8 +730,8 @@ fn deprecation_refuses_on_both_reimport_paths() {
         AT_ONE,
     )
     .expect("the deprecation lands");
-    let error =
-        import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO).expect_err("the no-op re-import refuses");
+    let error = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, None)
+        .expect_err("the no-op re-import refuses");
     assert!(
         error.to_string().contains("reverses no deprecation"),
         "got: {error}"
@@ -734,8 +740,8 @@ fn deprecation_refuses_on_both_reimport_paths() {
         "An ontology for the tests",
         "An ontology for the tests, revised",
     );
-    let error =
-        import_ogs(&dir, &changed, ORIGIN, AT_TWO).expect_err("the changed re-import refuses");
+    let error = import_ogs(&dir, &changed, ORIGIN, AT_TWO, None)
+        .expect_err("the changed re-import refuses");
     assert!(
         error.to_string().contains("reverses no deprecation"),
         "got: {error}"
@@ -745,12 +751,12 @@ fn deprecation_refuses_on_both_reimport_paths() {
 #[test]
 fn a_human_edit_and_a_divergent_stored_copy_are_refused() {
     let dir = copy("edited");
-    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE).expect("the import lands");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, None).expect("the import lands");
     let rel = "curated/test-ontology.md";
     let edited = format!("{}\nA human note.\n", read(&dir, rel));
     fs::write(dir.join(rel), &edited).expect("plant the human edit");
-    let error =
-        import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO).expect_err("the no-op re-import refuses");
+    let error = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, None)
+        .expect_err("the no-op re-import refuses");
     assert!(
         error
             .to_string()
@@ -761,8 +767,8 @@ fn a_human_edit_and_a_divergent_stored_copy_are_refused() {
         "An ontology for the tests",
         "An ontology for the tests, revised",
     );
-    let error =
-        import_ogs(&dir, &changed, ORIGIN, AT_TWO).expect_err("the changed re-import refuses");
+    let error = import_ogs(&dir, &changed, ORIGIN, AT_TWO, None)
+        .expect_err("the changed re-import refuses");
     assert!(
         error
             .to_string()
@@ -776,10 +782,10 @@ fn a_human_edit_and_a_divergent_stored_copy_are_refused() {
     );
 
     let dir = copy("divergent");
-    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE).expect("the import lands");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, None).expect("the import lands");
     fs::write(dir.join("curated/test-ontology.ogs.json"), &changed)
         .expect("plant the divergent stored copy");
-    let error = import_ogs(&dir, &changed, ORIGIN, AT_TWO)
+    let error = import_ogs(&dir, &changed, ORIGIN, AT_TWO, None)
         .expect_err("the import refuses to certify the divergence");
     assert!(
         error
@@ -799,8 +805,8 @@ fn occupancy_refusals_protect_what_stands() {
     )
     .expect("plant the human concept");
     let before = bundle_files(&dir);
-    let error =
-        import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE).expect_err("the import refuses");
+    let error = import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE, None)
+        .expect_err("the import refuses");
     assert!(
         error
             .to_string()
@@ -811,10 +817,10 @@ fn occupancy_refusals_protect_what_stands() {
 
     // A stored copy with no concept beside it.
     let dir = copy("occupancy-orphan");
-    import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE).expect("the import lands");
+    import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE, None).expect("the import lands");
     fs::remove_file(dir.join("curated/movies.md")).expect("remove the concept");
-    let error =
-        import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_TWO).expect_err("the import refuses");
+    let error = import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_TWO, None)
+        .expect_err("the import refuses");
     assert!(
         error
             .to_string()
@@ -824,10 +830,10 @@ fn occupancy_refusals_protect_what_stands() {
 
     // The same model arriving in the other syntax.
     let dir = copy("occupancy-cross-syntax");
-    import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE).expect("the import lands");
+    import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE, None).expect("the import lands");
     let before = bundle_files(&dir);
     let as_json = "{\"schema\": \"https://neo4j.com/docs/ontology-graph-spec/1.0.0/schema.json\", \"version\": \"1\", \"id\": \"movies\"}";
-    let error = import_ogs(&dir, as_json, "models/movies.json", AT_TWO)
+    let error = import_ogs(&dir, as_json, "models/movies.json", AT_TWO, None)
         .expect_err("the cross-syntax import refuses");
     assert!(
         error.to_string().contains("different stored copy"),
@@ -845,15 +851,15 @@ fn occupancy_refusals_protect_what_stands() {
 
     // A concept whose sources name a different stored copy.
     let dir = copy("occupancy-different-copy");
-    import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE).expect("the import lands");
+    import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_ONE, None).expect("the import lands");
     let rel = "curated/movies.md";
     let redirected = read(&dir, rel).replace(
         "resource: curated/movies.ogs.yaml",
         "resource: curated/other.ogs.yaml",
     );
     fs::write(dir.join(rel), &redirected).expect("redirect the sources");
-    let error =
-        import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_TWO).expect_err("the import refuses");
+    let error = import_ogs(&dir, DOC_YAML, "models/movies.yaml", AT_TWO, None)
+        .expect_err("the import refuses");
     assert!(
         error.to_string().contains("different stored copy"),
         "got: {error}"
@@ -865,13 +871,14 @@ fn underivable_and_reserved_ids_are_refused() {
     let dir = copy("reserved");
     let before = bundle_files(&dir);
     let reserved = "{\"schema\": \"https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\", \"version\": \"1\", \"id\": \"Index\"}";
-    let error = import_ogs(&dir, reserved, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_ogs(&dir, reserved, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("reserves for its own index"),
         "got: {error}"
     );
     let underivable = "{\"schema\": \"https://neo4j.com/docs/ontology-graph-spec/1.1.0/schema.json\", \"version\": \"1\", \"id\": \"???\"}";
-    let error = import_ogs(&dir, underivable, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error =
+        import_ogs(&dir, underivable, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("derives no bundle path"),
         "got: {error}"
@@ -883,7 +890,7 @@ fn underivable_and_reserved_ids_are_refused() {
 fn hostile_documents_author_nothing_in_the_bundle() {
     let dir = copy("hostile");
     let registry_before = render_registry(&read_bundle(&dir), AT_ONE);
-    let outcomes = import_ogs(&dir, DOC_HOSTILE, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_ogs(&dir, DOC_HOSTILE, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
     let concept = read(&dir, "curated/hostile-ontology.md");
     let body = parse_document(&concept).body;
@@ -919,7 +926,7 @@ fn fulltext_options_carry_the_schemas_own_member_names() {
     let document = json_doc(
         "\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"FULLTEXT\", \"labels\": [\"N\"], \"properties\": [\"a\"], \"options\": {\"type\": \"FULLTEXT\", \"fulltext.eventually_consistent\": true, \"fulltext.eventually_consistent_apply_parallelism\": 2, \"fulltext.eventually_consistent_refresh_interval\": \"1m\", \"fulltext.eventually_consistent_refresh_parallelism\": 3, \"fulltext.eventually_consistent_index_update_queue_max_length\": 64}}}}}}",
     );
-    let outcomes = import_ogs(&dir, &document, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_ogs(&dir, &document, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
     let concept = read(&dir, "curated/case.md");
     for line in [
@@ -943,7 +950,7 @@ fn nulls_in_nullable_members_read_as_not_standing() {
     let document = json_doc(
         "\"nodes\": {\"n\": {\"label\": null, \"properties\": {\"p\": {\"type\": \"STRING\", \"dimension\": null, \"must_exist\": null, \"name\": null}}, \"constraints\": {\"c\": {\"type\": \"UNIQUE\", \"properties\": [\"p\"], \"name\": null}}}}",
     );
-    let outcomes = import_ogs(&dir, &document, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_ogs(&dir, &document, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
     let concept = read(&dir, "curated/case.md");
     assert!(
@@ -972,7 +979,7 @@ fn a_deeply_nested_yaml_document_is_refused_and_writes_nothing() {
         document.push_str(&level.to_string());
         document.push_str(":\n");
     }
-    let error = import_ogs(&dir, &document, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_ogs(&dir, &document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("nests past 128 levels"),
         "got: {error}"
@@ -984,13 +991,13 @@ fn a_deeply_nested_yaml_document_is_refused_and_writes_nothing() {
 fn a_stored_copy_in_the_other_syntax_than_its_name_is_refused() {
     let dir = copy("copy-syntax");
     let as_json = "{\"schema\": \"https://neo4j.com/docs/ontology-graph-spec/1.0.0/schema.json\", \"version\": \"1\", \"id\": \"movies\"}";
-    import_ogs(&dir, as_json, "models/movies.json", AT_ONE).expect("the import lands");
+    import_ogs(&dir, as_json, "models/movies.json", AT_ONE, None).expect("the import lands");
     let concept_before = read(&dir, "curated/movies.md");
     let as_yaml = "schema: https://neo4j.com/docs/ontology-graph-spec/1.0.0/schema.json\nversion: 1\nid: movies\n";
     fs::write(dir.join("curated/movies.ogs.json"), as_yaml).expect("swap the copy's bytes");
     let before = bundle_files(&dir);
-    let error =
-        import_ogs(&dir, as_json, "models/movies.json", AT_TWO).expect_err("the re-import refuses");
+    let error = import_ogs(&dir, as_json, "models/movies.json", AT_TWO, None)
+        .expect_err("the re-import refuses");
     assert!(
         error.to_string().contains("other syntax than its name"),
         "got: {error}"
@@ -1005,5 +1012,383 @@ fn a_stored_copy_in_the_other_syntax_than_its_name_is_refused() {
         read(&dir, "curated/movies.md"),
         concept_before,
         "the concept stands untouched"
+    );
+}
+
+// ----------------------------------------------------------------
+// The lockfile carriage. A handed-in lockfile stores verbatim at
+// the concept's derived .lock.json path, named by the concept's
+// marker and its second sources entry, under the occupancy
+// discipline the stored copy stands under.
+// ----------------------------------------------------------------
+
+/// One fetch's lockfile bytes, standing in for the ohi.lock.json
+/// that pinned the document's fetch.
+const LOCK_ONE: &[u8] = b"{\"format_version\":2,\"files\":[]}\n";
+
+/// A later fetch's lockfile bytes, differing from the first.
+const LOCK_TWO: &[u8] = b"{\"format_version\":2,\"files\":[{\"format\":\"ossie-yaml\"}]}\n";
+
+/// The derived lockfile path of the test ontology's concept.
+const LOCK_REL: &str = "curated/test-ontology.lock.json";
+
+#[test]
+fn a_fresh_import_with_a_lockfile_stores_and_names_it() {
+    let dir = copy("lockfile-fresh");
+    let outcomes =
+        import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_ONE,
+        "the lockfile bytes stand verbatim"
+    );
+    let concept = read(&dir, "curated/test-ontology.md");
+    assert!(
+        concept.contains("x-looseleaf-ogs-lockfile: curated/test-ontology.lock.json"),
+        "the marker names the lockfile:\n{concept}"
+    );
+    assert!(
+        concept.contains(
+            "  - id: lockfile\n    resource: curated/test-ontology.lock.json\n    title: Fetch lockfile recorded as provenance"
+        ),
+        "the second sources entry names the lockfile:\n{concept}"
+    );
+    let report = check_bundle(&dir);
+    assert_eq!(
+        report.files_checked, 23,
+        "the concept alone joins the check"
+    );
+    assert!(report.passed(), "the bundle checks clean");
+}
+
+#[test]
+fn a_fresh_import_without_a_lockfile_names_none() {
+    let dir = copy("lockfile-none");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, None).expect("the import lands");
+    assert!(!dir.join(LOCK_REL).exists(), "no lockfile file stands");
+    let concept = read(&dir, "curated/test-ontology.md");
+    assert!(
+        !concept.contains("lockfile"),
+        "no lockfile naming stands:\n{concept}"
+    );
+}
+
+#[test]
+fn a_no_op_reimport_with_the_same_lockfile_changes_nothing() {
+    let dir = copy("lockfile-noop");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let concept_before = read(&dir, "curated/test-ontology.md");
+    let outcomes = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, Some(LOCK_ONE))
+        .expect("the re-import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::AlreadyImported);
+    assert_eq!(
+        read(&dir, "curated/test-ontology.md"),
+        concept_before,
+        "the concept stands byte-identical"
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_ONE
+    );
+}
+
+#[test]
+fn a_lockfile_only_change_reimports_with_no_drops() {
+    let dir = copy("lockfile-only-change");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let rel = "curated/test-ontology.md";
+    stamp_verified(&dir, rel, "process:looseleaf-synthesis", AT_ONE).expect("stamp verified");
+    let text = read(&dir, rel);
+    let text = upsert_frontmatter(
+        &text,
+        "stale_after",
+        &Value::Scalar("2026-12-01".to_owned()),
+    )
+    .expect("upsert stale_after")
+    .text;
+    fs::write(dir.join(rel), &text).expect("write the stamped concept");
+    let outcomes = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, Some(LOCK_TWO))
+        .expect("the re-import lands");
+    assert_eq!(
+        outcomes[0].outcome,
+        ImportOutcome::Reimported {
+            dropped_verified: false,
+            dropped_stale_after: false
+        },
+        "a lockfile change is not a material change in the model"
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_TWO,
+        "the new lockfile bytes stand"
+    );
+    assert_eq!(
+        fs::read(dir.join("curated/test-ontology.ogs.json")).expect("the stored copy"),
+        DOC_JSON_FULL.as_bytes(),
+        "the stored copy stands untouched"
+    );
+    let concept = read(&dir, rel);
+    let frontmatter = parse_document(&concept)
+        .frontmatter
+        .expect("frontmatter parses");
+    assert!(
+        frontmatter.get("verified").is_some(),
+        "the verified stamp is kept"
+    );
+    assert!(
+        frontmatter.get("stale_after").is_some(),
+        "the stale_after record is kept"
+    );
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
+fn a_hand_altered_standing_lockfile_is_not_certified() {
+    let dir = copy("lockfile-altered");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    fs::write(dir.join(LOCK_REL), LOCK_TWO).expect("alter the standing lockfile by hand");
+    let outcomes = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, Some(LOCK_ONE))
+        .expect("the re-import lands");
+    assert_eq!(
+        outcomes[0].outcome,
+        ImportOutcome::Reimported {
+            dropped_verified: false,
+            dropped_stale_after: false
+        },
+        "the altered bytes are not certified as already imported"
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_ONE,
+        "the handed-in lockfile bytes stand again"
+    );
+}
+
+#[test]
+fn a_changed_reimport_with_a_lockfile_replaces_it_with_the_usual_drops() {
+    let dir = copy("lockfile-changed-with");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let rel = "curated/test-ontology.md";
+    stamp_verified(&dir, rel, "process:looseleaf-synthesis", AT_ONE).expect("stamp verified");
+    let changed = DOC_JSON_FULL.replace(
+        "An ontology for the tests",
+        "An ontology for the tests, revised",
+    );
+    let outcomes =
+        import_ogs(&dir, &changed, ORIGIN, AT_TWO, Some(LOCK_TWO)).expect("the re-import lands");
+    assert_eq!(
+        outcomes[0].outcome,
+        ImportOutcome::Reimported {
+            dropped_verified: true,
+            dropped_stale_after: false
+        }
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_TWO,
+        "the handed-in lockfile replaced the standing one"
+    );
+    assert_eq!(
+        fs::read(dir.join("curated/test-ontology.ogs.json")).expect("the stored copy"),
+        changed.as_bytes()
+    );
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
+fn a_changed_reimport_without_a_lockfile_keeps_the_standing_one() {
+    let dir = copy("lockfile-changed-without");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let changed = DOC_JSON_FULL.replace(
+        "An ontology for the tests",
+        "An ontology for the tests, revised",
+    );
+    let outcomes = import_ogs(&dir, &changed, ORIGIN, AT_TWO, None).expect("the re-import lands");
+    assert_eq!(
+        outcomes[0].outcome,
+        ImportOutcome::Reimported {
+            dropped_verified: false,
+            dropped_stale_after: false
+        }
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_ONE,
+        "the standing lockfile stands untouched"
+    );
+    let concept = read(&dir, "curated/test-ontology.md");
+    assert!(
+        concept.contains("x-looseleaf-ogs-lockfile: curated/test-ontology.lock.json"),
+        "the marker naming stands:\n{concept}"
+    );
+    assert!(
+        concept.contains("  - id: lockfile"),
+        "the sources entry naming stands:\n{concept}"
+    );
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
+fn a_missing_standing_lockfile_refuses_and_writes_nothing() {
+    let dir = copy("lockfile-missing");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    fs::remove_file(dir.join(LOCK_REL)).expect("remove the standing lockfile");
+    let before = bundle_files(&dir);
+    let concept_before = read(&dir, "curated/test-ontology.md");
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, handed_in)
+            .expect_err("the import refuses");
+        assert!(error.to_string().contains("is missing"), "got: {error}");
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+    assert_eq!(
+        read(&dir, "curated/test-ontology.md"),
+        concept_before,
+        "the concept stands untouched"
+    );
+}
+
+#[test]
+fn an_orphan_lockfile_refuses_a_fresh_import() {
+    let dir = copy("lockfile-orphan");
+    fs::write(dir.join(LOCK_REL), LOCK_ONE).expect("plant the orphan lockfile");
+    let before = bundle_files(&dir);
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, handed_in)
+            .expect_err("the import refuses");
+        assert!(
+            error
+                .to_string()
+                .contains("with no import concept beside it"),
+            "got: {error}"
+        );
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+}
+
+#[test]
+fn an_unnamed_standing_lockfile_refuses_as_an_orphan() {
+    let dir = copy("lockfile-unnamed");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, None).expect("the import lands");
+    fs::write(dir.join(LOCK_REL), LOCK_ONE).expect("plant the unnamed lockfile");
+    let before = bundle_files(&dir);
+    let error =
+        import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, None).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("no marker naming it"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn a_deprecated_concept_refuses_with_a_lockfile_handed_in() {
+    let dir = copy("lockfile-deprecated");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, None).expect("the import lands");
+    deprecate_concept(
+        &dir,
+        "curated/test-ontology.md",
+        "curated/standing-facts.md",
+        AT_ONE,
+    )
+    .expect("the deprecation lands");
+    let before = bundle_files(&dir);
+    let error = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, Some(LOCK_ONE))
+        .expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("reverses no deprecation"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "no lockfile was written");
+}
+
+#[test]
+fn a_directory_at_the_lockfile_path_refuses_on_the_no_op_path() {
+    let dir = copy("lockfile-directory-noop");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    fs::remove_file(dir.join(LOCK_REL)).expect("remove the standing lockfile");
+    fs::create_dir(dir.join(LOCK_REL)).expect("plant a directory at the lockfile path");
+    let before = bundle_files(&dir);
+    let concept_before = read(&dir, "curated/test-ontology.md");
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, handed_in)
+            .expect_err("the import refuses");
+        assert!(
+            error.to_string().contains("is not a readable file"),
+            "got: {error}"
+        );
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+    assert_eq!(
+        read(&dir, "curated/test-ontology.md"),
+        concept_before,
+        "the concept stands untouched"
+    );
+}
+
+#[test]
+fn a_directory_at_the_lockfile_path_refuses_on_the_changed_path() {
+    let dir = copy("lockfile-directory-changed");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    fs::remove_file(dir.join(LOCK_REL)).expect("remove the standing lockfile");
+    fs::create_dir(dir.join(LOCK_REL)).expect("plant a directory at the lockfile path");
+    let before = bundle_files(&dir);
+    let changed = DOC_JSON_FULL.replace(
+        "An ontology for the tests",
+        "An ontology for the tests, revised",
+    );
+    let error = import_ogs(&dir, &changed, ORIGIN, AT_TWO, None).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("is not a readable file"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn a_directory_at_the_lockfile_path_refuses_a_fresh_import_as_an_orphan() {
+    let dir = copy("lockfile-directory-fresh");
+    fs::create_dir(dir.join(LOCK_REL)).expect("plant a directory at the lockfile path");
+    let before = bundle_files(&dir);
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, handed_in)
+            .expect_err("the import refuses");
+        assert!(
+            error
+                .to_string()
+                .contains("with no import concept beside it"),
+            "got: {error}"
+        );
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+}
+
+#[test]
+fn a_stripped_lockfile_sources_entry_refuses_on_the_no_op_path() {
+    let dir = copy("lockfile-stripped-sources");
+    import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let rel = "curated/test-ontology.md";
+    let concept = read(&dir, rel);
+    let stripped = concept.replace(
+        "  - id: lockfile\n    resource: curated/test-ontology.lock.json\n    title: Fetch lockfile recorded as provenance\n",
+        "",
+    );
+    assert_ne!(stripped, concept, "the sources entry was stripped");
+    fs::write(dir.join(rel), &stripped).expect("write the stripped concept");
+    let before = bundle_files(&dir);
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error = import_ogs(&dir, DOC_JSON_FULL, ORIGIN, AT_TWO, handed_in)
+            .expect_err("the import refuses");
+        assert!(
+            error.to_string().contains("no sources entry naming it"),
+            "got: {error}"
+        );
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+    assert_eq!(
+        read(&dir, rel),
+        stripped,
+        "the stripped concept stands untouched"
     );
 }

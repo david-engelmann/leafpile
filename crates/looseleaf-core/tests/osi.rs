@@ -224,7 +224,7 @@ fn the_current_shape_imports_into_a_curated_concept() {
     let dir = copy("current");
     let before = check_bundle(&dir);
     assert!(before.passed(), "the clean fixture checks clean");
-    let outcomes = import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].name, "sales_model");
     assert_eq!(outcomes[0].path, "curated/sales-model.md");
@@ -265,7 +265,8 @@ fn the_current_shape_imports_into_a_curated_concept() {
 #[test]
 fn the_released_shape_imports_with_dialect_only_expressions() {
     let dir = copy("released");
-    let outcomes = import_osi(&dir, DOC_011, "models/tpcds.yaml", AT_ONE).expect("import lands");
+    let outcomes =
+        import_osi(&dir, DOC_011, "models/tpcds.yaml", AT_ONE, None).expect("import lands");
     assert_eq!(outcomes[0].path, "curated/tpcds-model.md");
     let concept = read(&dir, "curated/tpcds-model.md");
     assert!(concept.contains("x-looseleaf-osi-version: 0.1.1"));
@@ -280,7 +281,8 @@ fn the_released_shape_imports_with_dialect_only_expressions() {
 #[test]
 fn the_earlier_flat_shape_imports_under_its_declared_version() {
     let dir = copy("earlier");
-    let outcomes = import_osi(&dir, DOC_020, "models/legacy.yaml", AT_ONE).expect("import lands");
+    let outcomes =
+        import_osi(&dir, DOC_020, "models/legacy.yaml", AT_ONE, None).expect("import lands");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
     let concept = read(&dir, "curated/legacy-model.md");
     assert!(concept.contains("x-looseleaf-osi-version: 0.2.0.dev0"));
@@ -291,7 +293,7 @@ fn the_earlier_flat_shape_imports_under_its_declared_version() {
 #[test]
 fn ai_context_renders_at_every_level_and_as_a_plain_string() {
     let dir = copy("context");
-    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the current import lands");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the current import lands");
     let concept = read(&dir, "curated/sales-model.md");
     for line in [
         // Model level, a mapping whose instructions are a block
@@ -312,7 +314,8 @@ fn ai_context_renders_at_every_level_and_as_a_plain_string() {
         );
     }
     let dir = copy("context-released");
-    import_osi(&dir, DOC_011, "models/tpcds.yaml", AT_ONE).expect("the released import lands");
+    import_osi(&dir, DOC_011, "models/tpcds.yaml", AT_ONE, None)
+        .expect("the released import lands");
     let concept = read(&dir, "curated/tpcds-model.md");
     assert!(concept.contains("- `instructions`: Answer with the ANSI dialect."));
     // Field level, a plain string.
@@ -322,7 +325,7 @@ fn ai_context_renders_at_every_level_and_as_a_plain_string() {
 #[test]
 fn expression_forms_render_for_each_shape_rule() {
     let dir = copy("expressions");
-    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
     let concept = read(&dir, "curated/sales-model.md");
     for line in [
         "- Expression (sql): `order_id`",
@@ -341,7 +344,7 @@ fn expression_forms_render_for_each_shape_rule() {
 #[test]
 fn extension_data_renders_verbatim_in_both_forms() {
     let dir = copy("extensions-object");
-    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
     let concept = read(&dir, "curated/sales-model.md");
     assert!(concept.contains("- Vendor: `SNOWFLAKE`"));
     assert!(
@@ -351,7 +354,7 @@ fn extension_data_renders_verbatim_in_both_forms() {
         "the object form renders as its exact source span in a blockquoted fence, got:\n{concept}"
     );
     let dir = copy("extensions-string");
-    import_osi(&dir, DOC_011, "models/tpcds.yaml", AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_011, "models/tpcds.yaml", AT_ONE, None).expect("the import lands");
     let concept = read(&dir, "curated/tpcds-model.md");
     assert!(
         concept.contains(
@@ -364,7 +367,7 @@ fn extension_data_renders_verbatim_in_both_forms() {
 #[test]
 fn a_model_without_a_description_gets_the_derived_fill() {
     let dir = copy("fill");
-    import_osi(&dir, DOC_MINI, "models/mini.yaml", AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_MINI, "models/mini.yaml", AT_ONE, None).expect("the import lands");
     let concept = read(&dir, "curated/mini-model.md");
     assert!(concept.contains(
         "description: Semantic model mini_model, an OSI import under governing version 0.3.0.dev0"
@@ -434,7 +437,7 @@ fn refusals_name_their_construct_and_write_nothing() {
         let dir = copy(&format!("refusal-{index}"));
         let before = bundle_files(&dir);
         let error =
-            import_osi(&dir, document, ORIGIN, AT_ONE).expect_err("the document is refused");
+            import_osi(&dir, document, ORIGIN, AT_ONE, None).expect_err("the document is refused");
         assert!(
             error.to_string().contains(phrase),
             "case {index} names {phrase:?}, got: {error}"
@@ -500,7 +503,7 @@ semantic_model:
         let dir = copy(&format!("carriage-{index}"));
         let before = bundle_files(&dir);
         let error =
-            import_osi(&dir, document, ORIGIN, AT_ONE).expect_err("the document is refused");
+            import_osi(&dir, document, ORIGIN, AT_ONE, None).expect_err("the document is refused");
         assert!(
             error.to_string().contains(phrase),
             "case {index} names {phrase:?}, got: {error}"
@@ -516,7 +519,7 @@ fn occupancy_refusals_protect_what_stands() {
     let human = "---\ntype: Curated Memory\ntitle: \"Sales model\"\ndescription: \"Written by hand.\"\ngenerated: { by: \"person:ada\", at: \"2026-11-01T00:00:00Z\" }\nsources:\n  - id: notes\n    resource: daily/2026-11-01.md\n    title: Notes\n---\n\n# Sales model\n";
     fs::write(dir.join("curated/sales-model.md"), human).expect("plant the human concept");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(error.to_string().contains("did not write"), "got: {error}");
     assert_eq!(read(&dir, "curated/sales-model.md"), human);
     assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
@@ -524,11 +527,11 @@ fn occupancy_refusals_protect_what_stands() {
     // An import of a different model deriving the same path.
     let dir = copy("occupancy-other-model");
     let first = DOC_MINI.replace("mini_model", "Sales");
-    import_osi(&dir, &first, ORIGIN, AT_ONE).expect("the first import lands");
+    import_osi(&dir, &first, ORIGIN, AT_ONE, None).expect("the first import lands");
     let standing = read(&dir, "curated/sales.md");
     let before = bundle_files(&dir);
     let second = DOC_MINI.replace("mini_model", "Sales!");
-    let error = import_osi(&dir, &second, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_osi(&dir, &second, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("import of the model Sales"),
         "got: {error}"
@@ -548,11 +551,18 @@ fn occupancy_refusals_protect_what_stands() {
         &DOC_MINI.replace("mini_model", "Index"),
         ORIGIN,
         AT_ONE,
+        None,
     )
     .expect_err("the import refuses");
     assert!(error.to_string().contains("reserved"), "got: {error}");
-    let error = import_osi(&dir, &DOC_MINI.replace("mini_model", "???"), ORIGIN, AT_ONE)
-        .expect_err("the import refuses");
+    let error = import_osi(
+        &dir,
+        &DOC_MINI.replace("mini_model", "???"),
+        ORIGIN,
+        AT_ONE,
+        None,
+    )
+    .expect_err("the import refuses");
     assert!(
         error.to_string().contains("derives no path"),
         "got: {error}"
@@ -575,7 +585,7 @@ semantic_model:
 ";
     let dir = copy("colliding");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, colliding, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_osi(&dir, colliding, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("derive the same path"),
         "got: {error}"
@@ -592,7 +602,7 @@ semantic_model:
 ";
     let dir = copy("second-invalid");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, second_invalid, ORIGIN, AT_ONE).expect_err("refused whole");
+    let error = import_osi(&dir, second_invalid, ORIGIN, AT_ONE, None).expect_err("refused whole");
     assert!(
         error.to_string().contains("carries no datasets"),
         "got: {error}"
@@ -618,7 +628,7 @@ semantic_model:
         source: db.only
 ";
     let dir = copy("multi");
-    let outcomes = import_osi(&dir, document, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_osi(&dir, document, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes.len(), 2);
     assert_eq!(outcomes[0].path, "curated/alpha-model.md");
     assert_eq!(outcomes[1].path, "curated/beta-model.md");
@@ -628,10 +638,10 @@ semantic_model:
 #[test]
 fn the_same_document_at_a_later_time_is_a_no_op() {
     let dir = copy("no-op");
-    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
     let concept = read(&dir, "curated/sales-model.md");
     let stored = fs::read(dir.join("curated/sales-model.osi.yaml")).expect("the stored copy");
-    let outcomes = import_osi(&dir, DOC_030, ORIGIN, AT_TWO).expect("the re-import runs");
+    let outcomes = import_osi(&dir, DOC_030, ORIGIN, AT_TWO, None).expect("the re-import runs");
     assert_eq!(outcomes[0].outcome, ImportOutcome::AlreadyImported);
     assert_eq!(
         read(&dir, "curated/sales-model.md"),
@@ -651,7 +661,7 @@ fn the_same_document_at_a_later_time_is_a_no_op() {
 #[test]
 fn a_changed_reimport_drops_its_stamps_and_keeps_unknown_keys() {
     let dir = copy("reimport");
-    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
     let rel = "curated/sales-model.md";
     stamp_verified(&dir, rel, "process:looseleaf-synthesis", AT_ONE).expect("stamp verified");
     let text = read(&dir, rel);
@@ -667,7 +677,7 @@ fn a_changed_reimport_drops_its_stamps_and_keeps_unknown_keys() {
         .text;
     fs::write(dir.join(rel), &text).expect("write the stamped concept");
     let changed = DOC_030.replace("Sales reporting model", "Sales reporting model, revised");
-    let outcomes = import_osi(&dir, &changed, ORIGIN, AT_TWO).expect("the re-import lands");
+    let outcomes = import_osi(&dir, &changed, ORIGIN, AT_TWO, None).expect("the re-import lands");
     assert_eq!(
         outcomes[0].outcome,
         ImportOutcome::Reimported {
@@ -708,7 +718,7 @@ fn a_changed_reimport_drops_its_stamps_and_keeps_unknown_keys() {
 fn a_changed_reimport_refuses_a_deprecation_and_a_human_edit() {
     let changed = DOC_030.replace("Sales reporting model", "Sales reporting model, revised");
     let dir = copy("reimport-deprecated");
-    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
     deprecate_concept(
         &dir,
         "curated/sales-model.md",
@@ -716,18 +726,20 @@ fn a_changed_reimport_refuses_a_deprecation_and_a_human_edit() {
         AT_ONE,
     )
     .expect("the deprecation lands");
-    let error = import_osi(&dir, &changed, ORIGIN, AT_TWO).expect_err("the re-import refuses");
+    let error =
+        import_osi(&dir, &changed, ORIGIN, AT_TWO, None).expect_err("the re-import refuses");
     assert!(
         error.to_string().contains("reverses no deprecation"),
         "got: {error}"
     );
 
     let dir = copy("reimport-edited");
-    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
     let rel = "curated/sales-model.md";
     let edited = format!("{}\nA human note.\n", read(&dir, rel));
     fs::write(dir.join(rel), &edited).expect("plant the human edit");
-    let error = import_osi(&dir, &changed, ORIGIN, AT_TWO).expect_err("the re-import refuses");
+    let error =
+        import_osi(&dir, &changed, ORIGIN, AT_TWO, None).expect_err("the re-import refuses");
     assert!(
         error.to_string().contains("reconcile the edits by hand"),
         "got: {error}"
@@ -743,7 +755,7 @@ fn a_changed_reimport_refuses_a_deprecation_and_a_human_edit() {
 fn hostile_documents_author_nothing_in_the_bundle() {
     let dir = copy("hostile");
     let registry_before = render_registry(&read_bundle(&dir), AT_ONE);
-    let outcomes = import_osi(&dir, DOC_HOSTILE, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_osi(&dir, DOC_HOSTILE, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
     let concept = read(&dir, "curated/hostile-model.md");
     let body = parse_document(&concept).body;
@@ -793,7 +805,7 @@ datasets:
 ";
     let dir = copy("source-separator");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_osi(&dir, document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("separator character"),
         "got: {error}"
@@ -806,7 +818,8 @@ fn an_empty_sql_form_is_no_form() {
     let empty_only = DOC_MINI.replace("sql: id", "sql: \"\"");
     let dir = copy("empty-sql");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, &empty_only, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error =
+        import_osi(&dir, &empty_only, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("neither a sql form"),
         "got: {error}"
@@ -818,7 +831,7 @@ fn an_empty_sql_form_is_no_form() {
         "        expression:\n          sql: \"\"\n          dialects:\n            - dialect: ANSI_SQL\n              expression: id\n",
     );
     let dir = copy("empty-sql-dialect");
-    import_osi(&dir, &beside_dialect, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, &beside_dialect, ORIGIN, AT_ONE, None).expect("the import lands");
     let concept = read(&dir, "curated/mini-model.md");
     assert!(concept.contains("- Expression (dialect ANSI_SQL): `id`"));
     assert!(
@@ -834,7 +847,8 @@ fn relationship_columns_are_checked_under_the_current_shape() {
     );
     let dir = copy("columns-undeclared");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, &undeclared, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error =
+        import_osi(&dir, &undeclared, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("does not declare"),
         "got: {error}"
@@ -846,7 +860,7 @@ fn relationship_columns_are_checked_under_the_current_shape() {
     );
     let dir = copy("columns-unequal");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, &unequal, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_osi(&dir, &unequal, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("same number of columns"),
         "got: {error}"
@@ -873,7 +887,7 @@ semantic_model:
         fields: []
 ";
     let dir = copy("released-worked");
-    let outcomes = import_osi(&dir, worked, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_osi(&dir, worked, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
     assert!(check_bundle(&dir).passed());
 
@@ -894,7 +908,7 @@ semantic_model:
 ";
     let dir = copy("released-parity");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, unequal, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_osi(&dir, unequal, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("same number of columns"),
         "got: {error}"
@@ -909,7 +923,7 @@ fn the_current_shape_resolves_names_without_case() {
         "    source: db.only\n    primary_key: [ID]\n",
     );
     let dir = copy("case-key");
-    let outcomes = import_osi(&dir, &key_case, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_osi(&dir, &key_case, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
 
     let field_case = DOC_MINI.replace(
@@ -918,7 +932,8 @@ fn the_current_shape_resolves_names_without_case() {
     );
     let dir = copy("case-fields");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, &field_case, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error =
+        import_osi(&dir, &field_case, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("two fields named"),
         "got: {error}"
@@ -929,7 +944,8 @@ fn the_current_shape_resolves_names_without_case() {
         "{DOC_MINI}relationships:\n  - name: rel\n    from: ONLY\n    to: only\n    from_columns: [id]\n    to_columns: [id]\n"
     );
     let dir = copy("case-endpoint");
-    let outcomes = import_osi(&dir, &endpoint_case, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes =
+        import_osi(&dir, &endpoint_case, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
 
     // The released shape runs no key membership check at all, so
@@ -950,14 +966,14 @@ semantic_model:
                   expression: id
 ";
     let dir = copy("case-released");
-    let outcomes = import_osi(&dir, released_case, ORIGIN, AT_ONE).expect("the import lands");
+    let outcomes = import_osi(&dir, released_case, ORIGIN, AT_ONE, None).expect("the import lands");
     assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
 }
 
 #[test]
 fn reimporting_the_same_document_refuses_a_deprecation() {
     let dir = copy("reimport-same-deprecated");
-    import_osi(&dir, DOC_MINI, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_MINI, ORIGIN, AT_ONE, None).expect("the import lands");
     deprecate_concept(
         &dir,
         "curated/mini-model.md",
@@ -965,7 +981,8 @@ fn reimporting_the_same_document_refuses_a_deprecation() {
         AT_ONE,
     )
     .expect("the deprecation lands");
-    let error = import_osi(&dir, DOC_MINI, ORIGIN, AT_TWO).expect_err("the re-import refuses");
+    let error =
+        import_osi(&dir, DOC_MINI, ORIGIN, AT_TWO, None).expect_err("the re-import refuses");
     assert!(
         error.to_string().contains("reverses no deprecation"),
         "got: {error}"
@@ -975,14 +992,14 @@ fn reimporting_the_same_document_refuses_a_deprecation() {
 #[test]
 fn a_stored_copy_ahead_of_its_concept_is_refused_not_certified() {
     let dir = copy("diverged-copy");
-    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
     let concept_before = read(&dir, "curated/sales-model.md");
     let changed = DOC_030.replace("Sales reporting model", "Sales reporting model, revised");
     // Simulate the interrupted write: the changed document's
     // bytes stand as the stored copy while the concept still
     // renders the old document.
     fs::write(dir.join("curated/sales-model.osi.yaml"), &changed).expect("plant the diverged copy");
-    let error = import_osi(&dir, &changed, ORIGIN, AT_TWO)
+    let error = import_osi(&dir, &changed, ORIGIN, AT_TWO, None)
         .expect_err("the import refuses the diverged state");
     assert!(
         error.to_string().contains("reconcile the edits by hand"),
@@ -998,7 +1015,7 @@ fn a_stored_copy_ahead_of_its_concept_is_refused_not_certified() {
 #[test]
 fn an_import_from_a_different_stored_copy_is_refused() {
     let dir = copy("occupancy-other-copy");
-    import_osi(&dir, DOC_030, ORIGIN, AT_ONE).expect("the import lands");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
     let rel = "curated/sales-model.md";
     let text = read(&dir, rel);
     let redirected = text.replace(
@@ -1008,7 +1025,7 @@ fn an_import_from_a_different_stored_copy_is_refused() {
     assert_ne!(redirected, text, "the plant changed the sources entry");
     fs::write(dir.join(rel), &redirected).expect("plant the redirected sources");
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, DOC_030, ORIGIN, AT_TWO).expect_err("the import refuses");
+    let error = import_osi(&dir, DOC_030, ORIGIN, AT_TWO, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("different stored copy"),
         "got: {error}"
@@ -1033,7 +1050,7 @@ semantic_model:
         source: db.only
 ";
     let before = bundle_files(&dir);
-    let error = import_osi(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_osi(&dir, document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(error.to_string().contains("did not write"), "got: {error}");
     assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
     assert!(
@@ -1053,10 +1070,380 @@ fn a_deeply_nested_yaml_document_is_refused_and_writes_nothing() {
         document.push_str(&level.to_string());
         document.push_str(":\n");
     }
-    let error = import_osi(&dir, &document, ORIGIN, AT_ONE).expect_err("the import refuses");
+    let error = import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
     assert!(
         error.to_string().contains("nests past 128 levels"),
         "got: {error}"
     );
     assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+// ----------------------------------------------------------------
+// The lockfile carriage. A handed-in lockfile stores verbatim at
+// the concept's derived .lock.json path, named by the concept's
+// marker and its second sources entry, under the occupancy
+// discipline the stored copy stands under.
+// ----------------------------------------------------------------
+
+/// One fetch's lockfile bytes, standing in for the ohi.lock.json
+/// that pinned the document's fetch.
+const LOCK_ONE: &[u8] = b"{\"format_version\":2,\"files\":[]}\n";
+
+/// A later fetch's lockfile bytes, differing from the first.
+const LOCK_TWO: &[u8] = b"{\"format_version\":2,\"files\":[{\"format\":\"ossie-yaml\"}]}\n";
+
+/// The derived lockfile path of the sales model's concept.
+const LOCK_REL: &str = "curated/sales-model.lock.json";
+
+#[test]
+fn a_fresh_import_with_a_lockfile_stores_and_names_it() {
+    let dir = copy("lockfile-fresh");
+    let outcomes =
+        import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_ONE,
+        "the lockfile bytes stand verbatim"
+    );
+    let concept = read(&dir, "curated/sales-model.md");
+    assert!(
+        concept.contains("x-looseleaf-osi-lockfile: curated/sales-model.lock.json"),
+        "the marker names the lockfile:\n{concept}"
+    );
+    assert!(
+        concept.contains(
+            "  - id: lockfile\n    resource: curated/sales-model.lock.json\n    title: Fetch lockfile recorded as provenance"
+        ),
+        "the second sources entry names the lockfile:\n{concept}"
+    );
+    let report = check_bundle(&dir);
+    assert_eq!(
+        report.files_checked, 23,
+        "the concept alone joins the check"
+    );
+    assert!(report.passed(), "the bundle checks clean");
+}
+
+#[test]
+fn a_fresh_import_without_a_lockfile_names_none() {
+    let dir = copy("lockfile-none");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
+    assert!(!dir.join(LOCK_REL).exists(), "no lockfile file stands");
+    let concept = read(&dir, "curated/sales-model.md");
+    assert!(
+        !concept.contains("lockfile"),
+        "no lockfile naming stands:\n{concept}"
+    );
+}
+
+#[test]
+fn a_no_op_reimport_with_the_same_lockfile_changes_nothing() {
+    let dir = copy("lockfile-noop");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let concept_before = read(&dir, "curated/sales-model.md");
+    let outcomes =
+        import_osi(&dir, DOC_030, ORIGIN, AT_TWO, Some(LOCK_ONE)).expect("the re-import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::AlreadyImported);
+    assert_eq!(
+        read(&dir, "curated/sales-model.md"),
+        concept_before,
+        "the concept stands byte-identical"
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_ONE
+    );
+}
+
+#[test]
+fn a_lockfile_only_change_reimports_with_no_drops() {
+    let dir = copy("lockfile-only-change");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let rel = "curated/sales-model.md";
+    stamp_verified(&dir, rel, "process:looseleaf-synthesis", AT_ONE).expect("stamp verified");
+    let text = read(&dir, rel);
+    let text = upsert_frontmatter(
+        &text,
+        "stale_after",
+        &Value::Scalar("2026-12-01".to_owned()),
+    )
+    .expect("upsert stale_after")
+    .text;
+    fs::write(dir.join(rel), &text).expect("write the stamped concept");
+    let outcomes =
+        import_osi(&dir, DOC_030, ORIGIN, AT_TWO, Some(LOCK_TWO)).expect("the re-import lands");
+    assert_eq!(
+        outcomes[0].outcome,
+        ImportOutcome::Reimported {
+            dropped_verified: false,
+            dropped_stale_after: false
+        },
+        "a lockfile change is not a material change in the model"
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_TWO,
+        "the new lockfile bytes stand"
+    );
+    assert_eq!(
+        fs::read(dir.join("curated/sales-model.osi.yaml")).expect("the stored copy"),
+        DOC_030.as_bytes(),
+        "the stored copy stands untouched"
+    );
+    let concept = read(&dir, rel);
+    let frontmatter = parse_document(&concept)
+        .frontmatter
+        .expect("frontmatter parses");
+    assert!(
+        frontmatter.get("verified").is_some(),
+        "the verified stamp is kept"
+    );
+    assert!(
+        frontmatter.get("stale_after").is_some(),
+        "the stale_after record is kept"
+    );
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
+fn a_hand_altered_standing_lockfile_is_not_certified() {
+    let dir = copy("lockfile-altered");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    fs::write(dir.join(LOCK_REL), LOCK_TWO).expect("alter the standing lockfile by hand");
+    let outcomes =
+        import_osi(&dir, DOC_030, ORIGIN, AT_TWO, Some(LOCK_ONE)).expect("the re-import lands");
+    assert_eq!(
+        outcomes[0].outcome,
+        ImportOutcome::Reimported {
+            dropped_verified: false,
+            dropped_stale_after: false
+        },
+        "the altered bytes are not certified as already imported"
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_ONE,
+        "the handed-in lockfile bytes stand again"
+    );
+}
+
+#[test]
+fn a_changed_reimport_with_a_lockfile_replaces_it_with_the_usual_drops() {
+    let dir = copy("lockfile-changed-with");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let rel = "curated/sales-model.md";
+    stamp_verified(&dir, rel, "process:looseleaf-synthesis", AT_ONE).expect("stamp verified");
+    let changed = DOC_030.replace("Sales reporting model", "Sales reporting model, revised");
+    let outcomes =
+        import_osi(&dir, &changed, ORIGIN, AT_TWO, Some(LOCK_TWO)).expect("the re-import lands");
+    assert_eq!(
+        outcomes[0].outcome,
+        ImportOutcome::Reimported {
+            dropped_verified: true,
+            dropped_stale_after: false
+        }
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_TWO,
+        "the handed-in lockfile replaced the standing one"
+    );
+    assert_eq!(
+        fs::read(dir.join("curated/sales-model.osi.yaml")).expect("the stored copy"),
+        changed.as_bytes()
+    );
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
+fn a_changed_reimport_without_a_lockfile_keeps_the_standing_one() {
+    let dir = copy("lockfile-changed-without");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let changed = DOC_030.replace("Sales reporting model", "Sales reporting model, revised");
+    let outcomes = import_osi(&dir, &changed, ORIGIN, AT_TWO, None).expect("the re-import lands");
+    assert_eq!(
+        outcomes[0].outcome,
+        ImportOutcome::Reimported {
+            dropped_verified: false,
+            dropped_stale_after: false
+        }
+    );
+    assert_eq!(
+        fs::read(dir.join(LOCK_REL)).expect("the stored lockfile"),
+        LOCK_ONE,
+        "the standing lockfile stands untouched"
+    );
+    let concept = read(&dir, "curated/sales-model.md");
+    assert!(
+        concept.contains("x-looseleaf-osi-lockfile: curated/sales-model.lock.json"),
+        "the marker naming stands:\n{concept}"
+    );
+    assert!(
+        concept.contains("  - id: lockfile"),
+        "the sources entry naming stands:\n{concept}"
+    );
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
+fn a_missing_standing_lockfile_refuses_and_writes_nothing() {
+    let dir = copy("lockfile-missing");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    fs::remove_file(dir.join(LOCK_REL)).expect("remove the standing lockfile");
+    let before = bundle_files(&dir);
+    let concept_before = read(&dir, "curated/sales-model.md");
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error =
+            import_osi(&dir, DOC_030, ORIGIN, AT_TWO, handed_in).expect_err("the import refuses");
+        assert!(error.to_string().contains("is missing"), "got: {error}");
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+    assert_eq!(
+        read(&dir, "curated/sales-model.md"),
+        concept_before,
+        "the concept stands untouched"
+    );
+}
+
+#[test]
+fn an_orphan_lockfile_refuses_a_fresh_import() {
+    let dir = copy("lockfile-orphan");
+    fs::create_dir_all(dir.join("curated")).expect("the curated directory");
+    fs::write(dir.join(LOCK_REL), LOCK_ONE).expect("plant the orphan lockfile");
+    let before = bundle_files(&dir);
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error =
+            import_osi(&dir, DOC_030, ORIGIN, AT_ONE, handed_in).expect_err("the import refuses");
+        assert!(
+            error
+                .to_string()
+                .contains("with no import concept beside it"),
+            "got: {error}"
+        );
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+}
+
+#[test]
+fn an_unnamed_standing_lockfile_refuses_as_an_orphan() {
+    let dir = copy("lockfile-unnamed");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
+    fs::write(dir.join(LOCK_REL), LOCK_ONE).expect("plant the unnamed lockfile");
+    let before = bundle_files(&dir);
+    let error = import_osi(&dir, DOC_030, ORIGIN, AT_TWO, None).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("no marker naming it"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn a_deprecated_concept_refuses_with_a_lockfile_handed_in() {
+    let dir = copy("lockfile-deprecated");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, None).expect("the import lands");
+    deprecate_concept(
+        &dir,
+        "curated/sales-model.md",
+        "curated/standing-facts.md",
+        AT_ONE,
+    )
+    .expect("the deprecation lands");
+    let before = bundle_files(&dir);
+    let error =
+        import_osi(&dir, DOC_030, ORIGIN, AT_TWO, Some(LOCK_ONE)).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("reverses no deprecation"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "no lockfile was written");
+}
+
+#[test]
+fn a_directory_at_the_lockfile_path_refuses_on_the_no_op_path() {
+    let dir = copy("lockfile-directory-noop");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    fs::remove_file(dir.join(LOCK_REL)).expect("remove the standing lockfile");
+    fs::create_dir(dir.join(LOCK_REL)).expect("plant a directory at the lockfile path");
+    let before = bundle_files(&dir);
+    let concept_before = read(&dir, "curated/sales-model.md");
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error =
+            import_osi(&dir, DOC_030, ORIGIN, AT_TWO, handed_in).expect_err("the import refuses");
+        assert!(
+            error.to_string().contains("is not a readable file"),
+            "got: {error}"
+        );
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+    assert_eq!(
+        read(&dir, "curated/sales-model.md"),
+        concept_before,
+        "the concept stands untouched"
+    );
+}
+
+#[test]
+fn a_directory_at_the_lockfile_path_refuses_on_the_changed_path() {
+    let dir = copy("lockfile-directory-changed");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    fs::remove_file(dir.join(LOCK_REL)).expect("remove the standing lockfile");
+    fs::create_dir(dir.join(LOCK_REL)).expect("plant a directory at the lockfile path");
+    let before = bundle_files(&dir);
+    let changed = DOC_030.replace("Sales reporting model", "Sales reporting model, revised");
+    let error = import_osi(&dir, &changed, ORIGIN, AT_TWO, None).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("is not a readable file"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn a_directory_at_the_lockfile_path_refuses_a_fresh_import_as_an_orphan() {
+    let dir = copy("lockfile-directory-fresh");
+    fs::create_dir_all(dir.join("curated")).expect("the curated directory");
+    fs::create_dir(dir.join(LOCK_REL)).expect("plant a directory at the lockfile path");
+    let before = bundle_files(&dir);
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error =
+            import_osi(&dir, DOC_030, ORIGIN, AT_ONE, handed_in).expect_err("the import refuses");
+        assert!(
+            error
+                .to_string()
+                .contains("with no import concept beside it"),
+            "got: {error}"
+        );
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+}
+
+#[test]
+fn a_stripped_lockfile_sources_entry_refuses_on_the_no_op_path() {
+    let dir = copy("lockfile-stripped-sources");
+    import_osi(&dir, DOC_030, ORIGIN, AT_ONE, Some(LOCK_ONE)).expect("the import lands");
+    let rel = "curated/sales-model.md";
+    let concept = read(&dir, rel);
+    let stripped = concept.replace(
+        "  - id: lockfile\n    resource: curated/sales-model.lock.json\n    title: Fetch lockfile recorded as provenance\n",
+        "",
+    );
+    assert_ne!(stripped, concept, "the sources entry was stripped");
+    fs::write(dir.join(rel), &stripped).expect("write the stripped concept");
+    let before = bundle_files(&dir);
+    for handed_in in [None, Some(LOCK_ONE)] {
+        let error =
+            import_osi(&dir, DOC_030, ORIGIN, AT_TWO, handed_in).expect_err("the import refuses");
+        assert!(
+            error.to_string().contains("no sources entry naming it"),
+            "got: {error}"
+        );
+    }
+    assert_eq!(bundle_files(&dir), before, "the refusals wrote nothing");
+    assert_eq!(
+        read(&dir, rel),
+        stripped,
+        "the stripped concept stands untouched"
+    );
 }

@@ -33,12 +33,12 @@ use crate::PROFILE_NAME;
 use crate::frontmatter::{self, Value};
 use crate::indexes::frontmatter_span;
 use crate::osi::{
-    Node, NodeKind, backticked, check_name, child, entries_of, parse_yaml, push_code, push_fence,
-    push_labelled, push_text, slug_of, top_entry_key,
+    LockfileAction, Node, NodeKind, backticked, check_name, child, entries_of, lockfile_rel,
+    parse_yaml, push_code, push_fence, push_labelled, push_text, slug_of, top_entry_key,
 };
 use crate::registry::escape_quoted;
 use crate::stamps::stamp_parts;
-use crate::write::{invalid_input, render_scalar, write_via_temp};
+use crate::write::{invalid_input, render_scalar, write_bytes_via_temp, write_via_temp};
 
 /// The schema address of the specification's 1.1.0 release, one of
 /// the two addresses the import carries.
@@ -151,18 +151,30 @@ pub struct ImportedModel {
 /// leaves the bundle untouched, and the writes land the stored
 /// copy first and the concept second.
 ///
+/// The caller may hand in the bytes of the lockfile that pinned
+/// the document's fetch, as `lockfile`, under the discipline the
+/// OSI import carries: the bytes store verbatim at the concept's
+/// path with its extension replaced by `.lock.json`, the concept
+/// names them in a second `sources` entry and in the
+/// `x-looseleaf-ogs-lockfile` marker, a re-import handing in none
+/// leaves a standing lockfile exactly as it stands, and a
+/// handed-in lockfile differing where the document is unchanged
+/// is a provenance-only re-import with no stamps dropped.
+///
 /// # Errors
 ///
 /// Returns an error when the stamp is not a real calendar date
 /// with an optional real time, when the origin names nothing,
 /// when the document refuses under the format's rules as this
-/// import carries them, or when the bundle stands in a state the
+/// import carries them, when the lockfile state at the derived
+/// path cannot be read, or when the bundle stands in a state the
 /// import does not own.
 pub fn import_ogs(
     root: &Path,
     document: &str,
     origin: &str,
     at: &str,
+    lockfile: Option<&[u8]>,
 ) -> std::io::Result<Vec<ImportedModel>> {
     if stamp_parts(at).is_none() {
         return Err(invalid_input(format!(
@@ -174,40 +186,71 @@ pub fn import_ogs(
     }
     let model = parse_ogs_document(document).map_err(invalid_input)?;
     let (concept_rel, stored_rel) = derived_paths(&model).map_err(invalid_input)?;
-    let plan = plan_model(root, &model, document, &concept_rel, &stored_rel)?;
-    if matches!(plan, Plan::Write | Plan::Reimport(_)) {
+    let lock_rel = lockfile_rel(&concept_rel);
+    let plan = plan_model(
+        root,
+        &model,
+        document,
+        &concept_rel,
+        &stored_rel,
+        &lock_rel,
+        lockfile,
+    )?;
+    if matches!(plan, Plan::Write { .. } | Plan::Reimport(_)) {
         let curated = root.join("curated");
         if !curated.is_dir() {
             std::fs::create_dir(&curated)?;
         }
     }
+    let (action, write_document) = match &plan {
+        Plan::Already => (LockfileAction::None, false),
+        Plan::Write { lockfile } => (*lockfile, true),
+        Plan::Reimport(plan) => (plan.lockfile, plan.rewrite_document),
+    };
     let write = ModelWrite {
         model: &model,
         concept_rel: &concept_rel,
         stored_rel: &stored_rel,
+        lock_rel: &lock_rel,
         document,
+        lockfile: match action {
+            LockfileAction::Write => lockfile,
+            LockfileAction::None | LockfileAction::Standing => None,
+        },
+        names_lockfile: !matches!(action, LockfileAction::None),
+        write_document,
         origin,
         at,
     };
-    let outcome = match plan {
-        Plan::Already => ImportOutcome::AlreadyImported,
-        Plan::Write => {
-            write_model(root, &write, &[])?;
-            ImportOutcome::Imported
-        }
-        Plan::Reimport(plan) => {
-            write_model(root, &write, &plan.preserved)?;
-            ImportOutcome::Reimported {
-                dropped_verified: plan.dropped_verified,
-                dropped_stale_after: plan.dropped_stale_after,
-            }
-        }
-    };
+    let outcome = execute_plan(root, &plan, &write)?;
     Ok(vec![ImportedModel {
         name: model.id.clone(),
         path: concept_rel,
         outcome,
     }])
+}
+
+/// Carry out one model's plan, writing what the plan calls for,
+/// and report the outcome the plan stands for.
+fn execute_plan(
+    root: &Path,
+    plan: &Plan,
+    write: &ModelWrite<'_>,
+) -> std::io::Result<ImportOutcome> {
+    match plan {
+        Plan::Already => Ok(ImportOutcome::AlreadyImported),
+        Plan::Write { .. } => {
+            write_model(root, write, &[])?;
+            Ok(ImportOutcome::Imported)
+        }
+        Plan::Reimport(plan) => {
+            write_model(root, write, &plan.preserved)?;
+            Ok(ImportOutcome::Reimported {
+                dropped_verified: plan.dropped_verified,
+                dropped_stale_after: plan.dropped_stale_after,
+            })
+        }
+    }
 }
 
 /// The inputs of one model's writes, gathered so the write step
@@ -219,29 +262,56 @@ struct ModelWrite<'a> {
     concept_rel: &'a str,
     /// The bundle-relative stored copy path.
     stored_rel: &'a str,
+    /// The bundle-relative lockfile path.
+    lock_rel: &'a str,
     /// The document text, written as the stored copy.
     document: &'a str,
+    /// The handed-in lockfile's bytes, when this write stores
+    /// them at the lockfile path.
+    lockfile: Option<&'a [u8]>,
+    /// Whether the written concept names a lockfile, its own
+    /// write's or a standing one the import leaves untouched.
+    names_lockfile: bool,
+    /// Whether this write stores the document copy. A
+    /// provenance-only re-import leaves the standing copy, which
+    /// is byte-identical to the document, exactly as it stands.
+    write_document: bool,
     /// The origin recorded on the concept.
     origin: &'a str,
     /// The generation stamp.
     at: &'a str,
 }
 
-/// Write one model's stored copy and then its concept.
+/// Write one model's stored files and then its concept: the
+/// stored copy and the lockfile land before the concept that
+/// names them, so no standing concept names a file that is not
+/// there.
 fn write_model(root: &Path, write: &ModelWrite<'_>, preserved: &[String]) -> std::io::Result<()> {
-    write_via_temp(&root.join(write.stored_rel), write.document)?;
+    if write.write_document {
+        write_via_temp(&root.join(write.stored_rel), write.document)?;
+    }
+    if let Some(bytes) = write.lockfile {
+        write_bytes_via_temp(&root.join(write.lock_rel), bytes)?;
+    }
     let concept = render_concept(write, preserved);
     write_via_temp(&root.join(write.concept_rel), &concept)
 }
 
 /// What planning decided for one model.
 enum Plan {
-    /// No standing import; write both files.
-    Write,
+    /// No standing import; write both files, and a third when a
+    /// lockfile is handed in.
+    Write {
+        /// What the write does with the handed-in lockfile.
+        lockfile: LockfileAction,
+    },
     /// The same document stands imported; write nothing.
     Already,
     /// A changed document; rewrite both files, carrying the
-    /// preservation the standing concept earned.
+    /// preservation the standing concept earned. A provenance-only
+    /// change, where the document stands identical and only the
+    /// handed-in lockfile differs, takes this plan too, with no
+    /// stamps dropped and the stored copy left standing.
     Reimport(ReimportPlan),
 }
 
@@ -254,6 +324,10 @@ struct ReimportPlan {
     /// The standing frontmatter blocks the import does not manage,
     /// raw and in standing order.
     preserved: Vec<String>,
+    /// What the write does with the lockfile.
+    lockfile: LockfileAction,
+    /// Whether the write stores the document copy again.
+    rewrite_document: bool,
 }
 
 /// Plan one model's import against the standing bundle, reading
@@ -265,9 +339,12 @@ fn plan_model(
     document: &str,
     concept_rel: &str,
     stored_rel: &str,
+    lock_rel: &str,
+    lockfile: Option<&[u8]>,
 ) -> std::io::Result<Plan> {
     let concept_path = root.join(concept_rel);
     let stored_path = root.join(stored_rel);
+    let lock_path = root.join(lock_rel);
     if !concept_path.exists() {
         for candidate in [stored_rel.to_string(), other_stored_rel(stored_rel)] {
             if root.join(&candidate).exists() {
@@ -278,7 +355,19 @@ fn plan_model(
                 )));
             }
         }
-        return Ok(Plan::Write);
+        if lock_path.exists() {
+            return Err(invalid_input(format!(
+                "a lockfile stands at {lock_rel} with no import concept beside it, and \
+                 the import cannot tell what state the bundle is in; reconcile it by hand"
+            )));
+        }
+        return Ok(Plan::Write {
+            lockfile: if lockfile.is_some() {
+                LockfileAction::Write
+            } else {
+                LockfileAction::None
+            },
+        });
     }
     let text = std::fs::read_to_string(&concept_path)?;
     let parsed = frontmatter::parse_document(&text);
@@ -324,13 +413,105 @@ fn plan_model(
             model.id
         )));
     }
+    let standing_lockfile =
+        check_lockfile_standing(fm, &parsed, &lock_path, concept_rel, lock_rel)?;
     let stored = std::fs::read_to_string(&stored_path)?;
     if stored == document {
         check_body_untouched(&stored, &parsed.body, stored_rel)?;
-        return Ok(Plan::Already);
+        let Some(bytes) = lockfile else {
+            return Ok(Plan::Already);
+        };
+        if standing_lockfile.as_deref() == Some(bytes) {
+            return Ok(Plan::Already);
+        }
+        return Ok(Plan::Reimport(ReimportPlan {
+            dropped_verified: false,
+            dropped_stale_after: false,
+            preserved: preserved_blocks_keeping(&text, fm, &["verified", "stale_after"]),
+            lockfile: LockfileAction::Write,
+            rewrite_document: false,
+        }));
     }
     check_body_untouched(&stored, &parsed.body, stored_rel)?;
-    Ok(Plan::Reimport(plan_reimport(fm, &text)))
+    let action = if lockfile.is_some() {
+        LockfileAction::Write
+    } else if standing_lockfile.is_some() {
+        LockfileAction::Standing
+    } else {
+        LockfileAction::None
+    };
+    Ok(Plan::Reimport(plan_reimport(fm, &text, action)))
+}
+
+/// Read the standing concept's lockfile state, refusing the
+/// states the import cannot read, and return the standing
+/// lockfile's bytes when one stands named by the concept, the
+/// bytes the caller's comparisons then use. Standing is decided
+/// by reading, on the stored copy's own discipline: a marker
+/// naming the lockfile is the naming, and the named path must be
+/// a regular file the import can read, a marker whose file is
+/// missing or not a readable file being divergent state. The
+/// concept's sources must carry the lockfile entry naming the
+/// same path, the concept's second naming, and a marker standing
+/// with that entry gone is divergent state too. A lockfile file
+/// standing with no marker naming it is an orphan. Each state is
+/// refused on every path that reads the concept.
+fn check_lockfile_standing(
+    fm: &frontmatter::Frontmatter,
+    parsed: &frontmatter::Document,
+    lock_path: &Path,
+    concept_rel: &str,
+    lock_rel: &str,
+) -> std::io::Result<Option<Vec<u8>>> {
+    match fm.get_scalar("x-looseleaf-ogs-lockfile") {
+        Some(named) if named != lock_rel => Err(invalid_input(format!(
+            "{concept_rel} names the lockfile {named}, not the lockfile at {lock_rel}, \
+             and the import overwrites nothing it does not own"
+        ))),
+        Some(_) => {
+            let unreadable = || {
+                invalid_input(format!(
+                    "the lockfile at {lock_rel} named by {concept_rel} is not a \
+                     readable file, and the import cannot tell what state the bundle \
+                     is in; reconcile it by hand"
+                ))
+            };
+            let metadata = match std::fs::metadata(lock_path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(invalid_input(format!(
+                        "the lockfile at {lock_rel} named by {concept_rel} is missing, and \
+                         the import cannot tell what state the bundle is in; reconcile it \
+                         by hand"
+                    )));
+                }
+                Err(_) => return Err(unreadable()),
+            };
+            if !metadata.is_file() {
+                return Err(unreadable());
+            }
+            let bytes = std::fs::read(lock_path).map_err(|_| unreadable())?;
+            if !sources_name(parsed, lock_rel) {
+                return Err(invalid_input(format!(
+                    "{concept_rel} names the lockfile at {lock_rel} in its markers but \
+                     carries no sources entry naming it, so its lockfile naming was \
+                     altered, and the import cannot certify it; reconcile it by hand"
+                )));
+            }
+            Ok(Some(bytes))
+        }
+        None => {
+            if lock_path.exists() {
+                Err(invalid_input(format!(
+                    "a lockfile stands at {lock_rel} with no marker naming it in \
+                     {concept_rel}, and the import cannot tell what state the bundle is \
+                     in; reconcile it by hand"
+                )))
+            } else {
+                Ok(None)
+            }
+        }
+    }
 }
 
 /// The stored copy path in the other syntax, the path a stored
@@ -412,18 +593,24 @@ fn check_body_untouched(
 /// Read the re-import plan off the standing concept: which
 /// claim-side stamps drop, and which unmanaged frontmatter blocks
 /// stand preserved.
-fn plan_reimport(fm: &frontmatter::Frontmatter, text: &str) -> ReimportPlan {
+fn plan_reimport(
+    fm: &frontmatter::Frontmatter,
+    text: &str,
+    lockfile: LockfileAction,
+) -> ReimportPlan {
     ReimportPlan {
         dropped_verified: fm.get("verified").is_some(),
         dropped_stale_after: fm.get("stale_after").is_some(),
         preserved: preserved_blocks(text, fm),
+        lockfile,
+        rewrite_document: true,
     }
 }
 
 /// The frontmatter keys the import manages; a re-import drops the
 /// managed keys it rewrites and the claim-side stamps a material
 /// change voids, and preserves every other top-level block.
-const MANAGED_KEYS: [&str; 11] = [
+const MANAGED_KEYS: [&str; 12] = [
     "type",
     "title",
     "description",
@@ -435,6 +622,7 @@ const MANAGED_KEYS: [&str; 11] = [
     "x-looseleaf-ogs-schema",
     "x-looseleaf-ogs-model",
     "x-looseleaf-ogs-source",
+    "x-looseleaf-ogs-lockfile",
 ];
 
 /// Collect the standing frontmatter blocks whose top-level key the
@@ -442,11 +630,23 @@ const MANAGED_KEYS: [&str; 11] = [
 /// frontmatter reader returns first is the frontmatter itself,
 /// markers included; the body after it is never scanned.
 fn preserved_blocks(text: &str, frontmatter: &frontmatter::Frontmatter) -> Vec<String> {
+    preserved_blocks_keeping(text, frontmatter, &[])
+}
+
+/// The preserved blocks with named managed keys carried over too,
+/// for the provenance-only re-import, which keeps the standing
+/// `verified` and `stale_after` blocks because the model's content
+/// has not materially changed.
+fn preserved_blocks_keeping(
+    text: &str,
+    frontmatter: &frontmatter::Frontmatter,
+    keep: &[&str],
+) -> Vec<String> {
     let wanted: Vec<&str> = frontmatter
         .entries()
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| !MANAGED_KEYS.contains(key))
+        .filter(|key| !MANAGED_KEYS.contains(key) || keep.contains(key))
         .collect();
     if wanted.is_empty() {
         return Vec::new();
@@ -3453,6 +3653,7 @@ fn render_concept(write: &ModelWrite<'_>, preserved: &[String]) -> String {
     let frontmatter = render_frontmatter(
         write.model,
         write.stored_rel,
+        write.names_lockfile.then_some(write.lock_rel),
         write.origin,
         write.at,
         preserved,
@@ -3468,10 +3669,12 @@ fn render_concept(write: &ModelWrite<'_>, preserved: &[String]) -> String {
 fn render_frontmatter(
     model: &Model,
     stored_rel: &str,
+    lock_rel: Option<&str>,
     origin: &str,
     at: &str,
     preserved: &[String],
 ) -> String {
+    use std::fmt::Write as _;
     let title = model.name.as_deref().unwrap_or(&model.id);
     let description = model.description.clone().unwrap_or_else(|| {
         format!(
@@ -3480,15 +3683,29 @@ fn render_frontmatter(
         )
     });
     let mut out = format!(
-        "---\ntype: Curated Memory\ntitle: {}\ndescription: {}\ngenerated: {{ by: \"process:{PROFILE_NAME}\", at: \"{}\" }}\nsources:\n  - id: ogs-document\n    resource: {}\n    title: Ontology document imported into this concept\nx-looseleaf-ogs-schema: {}\nx-looseleaf-ogs-model: {}\nx-looseleaf-ogs-source: {}\n",
+        "---\ntype: Curated Memory\ntitle: {}\ndescription: {}\ngenerated: {{ by: \"process:{PROFILE_NAME}\", at: \"{}\" }}\nsources:\n  - id: ogs-document\n    resource: {}\n    title: Ontology document imported into this concept\n",
         render_scalar(title),
         render_scalar(&description),
         escape_quoted(at),
         render_scalar(stored_rel),
+    );
+    if let Some(lock_rel) = lock_rel {
+        let _ = writeln!(
+            out,
+            "  - id: lockfile\n    resource: {}\n    title: Fetch lockfile recorded as provenance",
+            render_scalar(lock_rel),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "x-looseleaf-ogs-schema: {}\nx-looseleaf-ogs-model: {}\nx-looseleaf-ogs-source: {}",
         render_scalar(&model.schema),
         render_scalar(&model.id),
         render_scalar(origin),
     );
+    if let Some(lock_rel) = lock_rel {
+        let _ = writeln!(out, "x-looseleaf-ogs-lockfile: {}", render_scalar(lock_rel));
+    }
     for block in preserved {
         out.push_str(block);
         out.push('\n');

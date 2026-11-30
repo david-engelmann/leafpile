@@ -68,7 +68,7 @@ fn main() -> ExitCode {
         other => {
             eprintln!("unknown subcommand {other}");
             eprintln!(
-                "usage: looseleaf [check <bundle>] [write-registry <bundle> --at <timestamp>] [write-indexes <bundle>] [write-root-index <bundle>] [append-log <bundle> --date <date> --entry <text> [--layer <curated|daily>]] [staleness <bundle> --at <timestamp>] [promote <bundle> --claim <id> --to <path> [--reason <text>]] [stamp-generated <bundle> --path <path> --at <timestamp> [--by <actor>]] [stamp-verified <bundle> --path <path> --by <actor> --at <timestamp>] [write-report <bundle> --at <timestamp> --section <token> --entry <text>] [queue <bundle> --at <timestamp> [--changed <path>]...] [deprecate <bundle> --path <path> --superseded-by <path> --at <timestamp>] [import-osi <bundle> --document <path> --at <timestamp>] [import-ogs <bundle> --document <path> --at <timestamp>]"
+                "usage: looseleaf [check <bundle>] [write-registry <bundle> --at <timestamp>] [write-indexes <bundle>] [write-root-index <bundle>] [append-log <bundle> --date <date> --entry <text> [--layer <curated|daily>]] [staleness <bundle> --at <timestamp>] [promote <bundle> --claim <id> --to <path> [--reason <text>]] [stamp-generated <bundle> --path <path> --at <timestamp> [--by <actor>]] [stamp-verified <bundle> --path <path> --by <actor> --at <timestamp>] [write-report <bundle> --at <timestamp> --section <token> --entry <text>] [queue <bundle> --at <timestamp> [--changed <path>]...] [deprecate <bundle> --path <path> --superseded-by <path> --at <timestamp>] [import-osi <bundle> --document <path> --at <timestamp> [--lockfile <path>]] [import-ogs <bundle> --document <path> --at <timestamp> [--lockfile <path>]]"
             );
             ExitCode::from(2)
         }
@@ -495,11 +495,14 @@ fn run_queue(args: &[OsString]) -> ExitCode {
 }
 
 fn run_import_osi(args: &[OsString]) -> ExitCode {
-    let shape_ok = args.len() == 5
+    let shape_ok = (args.len() == 5 || args.len() == 7)
         && args[1].to_str() == Some("--document")
-        && args[3].to_str() == Some("--at");
+        && args[3].to_str() == Some("--at")
+        && (args.len() == 5 || args[5].to_str() == Some("--lockfile"));
     if !shape_ok {
-        eprintln!("usage: looseleaf import-osi <bundle> --document <path> --at <timestamp>");
+        eprintln!(
+            "usage: looseleaf import-osi <bundle> --document <path> --at <timestamp> [--lockfile <path>]"
+        );
         return ExitCode::from(2);
     }
     let (Some(document), Some(at)) = (args[2].to_str(), args[4].to_str()) else {
@@ -513,7 +516,24 @@ fn run_import_osi(args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match looseleaf_core::osi::import_osi(Path::new(&args[0]), &text, document, at) {
+    let lockfile = if args.len() == 7 {
+        match std::fs::read(&args[6]) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                eprintln!("could not import the model, {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    match looseleaf_core::osi::import_osi(
+        Path::new(&args[0]),
+        &text,
+        document,
+        at,
+        lockfile.as_deref(),
+    ) {
         Ok(models) => {
             for model in &models {
                 let name = escape_line_field(&model.name);
@@ -549,11 +569,14 @@ fn run_import_osi(args: &[OsString]) -> ExitCode {
 }
 
 fn run_import_ogs(args: &[OsString]) -> ExitCode {
-    let shape_ok = args.len() == 5
+    let shape_ok = (args.len() == 5 || args.len() == 7)
         && args[1].to_str() == Some("--document")
-        && args[3].to_str() == Some("--at");
+        && args[3].to_str() == Some("--at")
+        && (args.len() == 5 || args[5].to_str() == Some("--lockfile"));
     if !shape_ok {
-        eprintln!("usage: looseleaf import-ogs <bundle> --document <path> --at <timestamp>");
+        eprintln!(
+            "usage: looseleaf import-ogs <bundle> --document <path> --at <timestamp> [--lockfile <path>]"
+        );
         return ExitCode::from(2);
     }
     let (Some(document), Some(at)) = (args[2].to_str(), args[4].to_str()) else {
@@ -567,7 +590,24 @@ fn run_import_ogs(args: &[OsString]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match looseleaf_core::ogs::import_ogs(Path::new(&args[0]), &text, document, at) {
+    let lockfile = if args.len() == 7 {
+        match std::fs::read(&args[6]) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                eprintln!("could not import the model, {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    match looseleaf_core::ogs::import_ogs(
+        Path::new(&args[0]),
+        &text,
+        document,
+        at,
+        lockfile.as_deref(),
+    ) {
         Ok(models) => {
             for model in &models {
                 let name = escape_line_field(&model.name);

@@ -308,6 +308,14 @@ pub(crate) fn bare_segment(segment: &str) -> &str {
 /// underlying failure's kind, since a permission refusal is
 /// not invalid input.
 pub(crate) fn write_via_temp(target: &Path, text: &str) -> std::io::Result<()> {
+    write_bytes_via_temp(target, text.as_bytes())
+}
+
+/// Write bytes through a sibling temporary file and a rename over
+/// the target, under the same discipline as `write_via_temp`, for
+/// the carried files whose bytes are never read as text, a stored
+/// lockfile above all.
+pub(crate) fn write_bytes_via_temp(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let temp = target.with_extension("md.tmp-looseleaf");
     match std::fs::remove_file(&temp) {
@@ -320,7 +328,7 @@ pub(crate) fn write_via_temp(target: &Path, text: &str) -> std::io::Result<()> {
         .create_new(true)
         .open(&temp)
         .map_err(|error| temp_refusal("create", &temp, &error))?;
-    file.write_all(text.as_bytes())
+    file.write_all(bytes)
         .map_err(|error| temp_refusal("write", &temp, &error))?;
     drop(file);
     std::fs::rename(&temp, target).map_err(|error| temp_refusal("rename", &temp, &error))
