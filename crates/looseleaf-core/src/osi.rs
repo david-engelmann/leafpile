@@ -673,6 +673,14 @@ pub(crate) fn child<'a>(entries: &'a [(String, Node)], key: &str) -> Option<&'a 
         .map(|(_, node)| node)
 }
 
+/// The deepest nesting the YAML reader carries. The JSON
+/// reader of the ontology import fixes the same bound for its
+/// tree, so the two syntaxes stand under one resource
+/// discipline: a document nesting past it refuses by name
+/// instead of consuming memory without limit, every block node
+/// retaining its full source span.
+const MAX_YAML_DEPTH: usize = 128;
+
 /// Parse a document in the carried subset. Document markers and
 /// directives are refused up front, because a block scalar's
 /// content lines are read raw further down and a marker at
@@ -696,7 +704,7 @@ pub(crate) fn parse_yaml(text: &str) -> Result<Node, String> {
         }
     }
     let mut parser = Parser { lines, pos: 0 };
-    let node = parser.parse_block()?;
+    let node = parser.parse_block(1)?;
     if let Some(index) = parser.peek()? {
         let line = &parser.lines[index];
         return Err(format!(
@@ -764,8 +772,13 @@ impl Parser {
     }
 
     /// Parse the block node standing at the next structural line, a
-    /// sequence, a mapping or a bare scalar.
-    fn parse_block(&mut self) -> Result<Node, String> {
+    /// sequence, a mapping or a bare scalar. `depth` is the node's
+    /// nesting depth, the root standing at 1, and a node past the
+    /// reader's bound refuses by name.
+    fn parse_block(&mut self, depth: usize) -> Result<Node, String> {
+        if depth > MAX_YAML_DEPTH {
+            return Err(format!("the document nests past {MAX_YAML_DEPTH} levels"));
+        }
         let Some(index) = self.peek()? else {
             return Ok(Node::scalar(String::new(), String::new()));
         };
@@ -774,9 +787,9 @@ impl Parser {
             (line.indent, line.content.clone())
         };
         if is_dash(&content) {
-            self.parse_sequence(indent, None)
+            self.parse_sequence(indent, None, depth)
         } else if split_key(&content).is_some() {
-            self.parse_mapping(indent, None)
+            self.parse_mapping(indent, None, depth)
         } else {
             self.pos = index + 1;
             let (text, span) = self.parse_plain_scalar(&content, indent)?;
@@ -792,7 +805,11 @@ impl Parser {
         &mut self,
         indent: usize,
         first: Option<(String, usize, usize)>,
+        depth: usize,
     ) -> Result<Node, String> {
+        if depth > MAX_YAML_DEPTH {
+            return Err(format!("the document nests past {MAX_YAML_DEPTH} levels"));
+        }
         let mut entries: Vec<(String, Node)> = Vec::new();
         let mut first = first;
         let mut start: Option<usize> = None;
@@ -824,7 +841,7 @@ impl Parser {
             if entries.iter().any(|(name, _)| *name == key) {
                 return Err(format!("duplicate key {key} in one mapping"));
             }
-            let value = self.parse_value(&rest, indent, number)?;
+            let value = self.parse_value(&rest, indent, number, depth + 1)?;
             entries.push((key, value));
         }
         let span = start.map_or_else(String::new, |start| self.span_lines(start));
@@ -840,7 +857,11 @@ impl Parser {
         &mut self,
         indent: usize,
         first: Option<(String, usize, usize)>,
+        depth: usize,
     ) -> Result<Node, String> {
+        if depth > MAX_YAML_DEPTH {
+            return Err(format!("the document nests past {MAX_YAML_DEPTH} levels"));
+        }
         let mut items: Vec<Node> = Vec::new();
         let mut first = first;
         let mut start: Option<usize> = None;
@@ -869,7 +890,7 @@ impl Parser {
             if start.is_none() {
                 start = Some(index);
             }
-            items.push(self.parse_sequence_item(&text, indent, number, index)?);
+            items.push(self.parse_sequence_item(&text, indent, number, index, depth)?);
         }
         let span = start.map_or_else(String::new, |start| self.span_lines(start));
         Ok(Node {
@@ -888,6 +909,7 @@ impl Parser {
         dash_indent: usize,
         number: usize,
         dash_index: usize,
+        depth: usize,
     ) -> Result<Node, String> {
         let content_col = dash_indent + 2;
         let text = text.trim();
@@ -895,7 +917,7 @@ impl Parser {
             if let Some(index) = self.peek()?
                 && self.lines[index].indent > dash_indent
             {
-                return self.parse_block();
+                return self.parse_block(depth + 1);
             }
             return Ok(Node::scalar(String::new(), String::new()));
         }
@@ -904,12 +926,16 @@ impl Parser {
         }
         if is_dash(text) {
             let inner = dash_text(text).to_owned();
-            return self.parse_sequence(content_col, Some((inner, number, dash_index)));
+            return self.parse_sequence(content_col, Some((inner, number, dash_index)), depth + 1);
         }
         if split_key(text).is_some() {
-            return self.parse_mapping(content_col, Some((text.to_owned(), number, dash_index)));
+            return self.parse_mapping(
+                content_col,
+                Some((text.to_owned(), number, dash_index)),
+                depth + 1,
+            );
         }
-        self.parse_inline(text, dash_indent, number)
+        self.parse_inline(text, dash_indent, number, depth + 1)
     }
 
     /// Parse the value of a mapping entry, from the text after its
@@ -921,6 +947,7 @@ impl Parser {
         rest: &str,
         key_indent: usize,
         number: usize,
+        depth: usize,
     ) -> Result<Node, String> {
         let rest = rest.trim();
         if rest.is_empty() || rest.starts_with('#') {
@@ -929,12 +956,12 @@ impl Parser {
             };
             let line = &self.lines[index];
             if line.indent > key_indent {
-                let mut node = self.parse_block()?;
+                let mut node = self.parse_block(depth)?;
                 node.span = self.span_lines(index);
                 return Ok(node);
             }
             if line.indent == key_indent && line.is_dash() {
-                let mut node = self.parse_sequence(key_indent, None)?;
+                let mut node = self.parse_sequence(key_indent, None, depth)?;
                 node.span = self.span_lines(index);
                 return Ok(node);
             }
@@ -943,7 +970,7 @@ impl Parser {
         if rest.starts_with('|') || rest.starts_with('>') {
             return self.parse_block_scalar(rest, key_indent, number);
         }
-        self.parse_inline(rest, key_indent, number)
+        self.parse_inline(rest, key_indent, number, depth)
     }
 
     /// Parse a value written on one line, a flow collection, a
@@ -955,13 +982,14 @@ impl Parser {
         text: &str,
         cont_threshold: usize,
         number: usize,
+        depth: usize,
     ) -> Result<Node, String> {
         let text = text.trim();
         let Some(first) = text.chars().next() else {
             return Ok(Node::scalar(String::new(), String::new()));
         };
         match first {
-            '[' => flow_sequence(text, number),
+            '[' => flow_sequence(text, number, depth),
             '{' => {
                 let (head, _) = split_comment(text);
                 if head.trim() == "{}" {
@@ -1461,7 +1489,12 @@ fn literal_block(lines: &[String], strip: bool) -> String {
 /// carries beyond the empty forms. Items are scalars or nested
 /// flow sequences, and a quoted scalar must close on the same
 /// line, flow style having no continuation lines in this subset.
-fn flow_sequence(text: &str, number: usize) -> Result<Node, String> {
+/// The sequence stands at nesting depth `depth`, under the same
+/// bound the block reader carries.
+fn flow_sequence(text: &str, number: usize, depth: usize) -> Result<Node, String> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(format!("the document nests past {MAX_YAML_DEPTH} levels"));
+    }
     let Some((inner, end)) = scan_flow(text) else {
         return Err(format!(
             "line {number} carries a flow sequence that never closes"
@@ -1477,7 +1510,7 @@ fn flow_sequence(text: &str, number: usize) -> Result<Node, String> {
         if part.is_empty() {
             continue;
         }
-        items.push(flow_value(part, number)?);
+        items.push(flow_value(part, number, depth + 1)?);
     }
     Ok(Node {
         span: text[..end].to_owned(),
@@ -1581,13 +1614,13 @@ fn skip_flow_quoted(text: &str, index: usize) -> Option<usize> {
 
 /// Parse one item of a flow sequence, a scalar or a nested flow
 /// sequence, under the same refusals as a standing inline value.
-fn flow_value(text: &str, number: usize) -> Result<Node, String> {
+fn flow_value(text: &str, number: usize, depth: usize) -> Result<Node, String> {
     let text = text.trim();
     let Some(first) = text.chars().next() else {
         return Ok(Node::scalar(String::new(), String::new()));
     };
     match first {
-        '[' => flow_sequence(text, number),
+        '[' => flow_sequence(text, number, depth),
         '{' => {
             if text == "{}" {
                 Ok(Node {

@@ -474,6 +474,59 @@ fn validation_refusals_name_their_rule_and_write_nothing() {
 }
 
 #[test]
+fn checkpoint_refusals_name_their_rule_and_write_nothing() {
+    let cases: Vec<(String, &str)> = vec![
+        (
+            json_doc(
+                "\"nodes\": {\"n\": {\"properties\": {\"p\": {\"one_of\": [\"a\\n- [fact|high] forged\"]}}}}",
+            ),
+            "separator character",
+        ),
+        (
+            json_doc(
+                "\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"constraints\": {\"c\": {\"type\": \"UNIQUE\", \"properties\": [\"a\"], \"name\": \"bad\\nname\"}}}}",
+            ),
+            "separator character",
+        ),
+        (
+            json_doc(
+                "\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"TEXT\", \"labels\": [\"N\"], \"properties\": [\"a\"], \"name\": \"bad\\nname\"}}}}}",
+            ),
+            "separator character",
+        ),
+        (
+            json_doc(
+                "\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"FULLTEXT\", \"labels\": [\"N\"], \"properties\": [\"a\"], \"options\": {\"type\": \"FULLTEXT\", \"fulltext.apply_parallelism\": 2}}}}}}",
+            ),
+            "does not define",
+        ),
+        (json_doc("\"nodes\": null"), "is null"),
+        (json_doc("\"description\": null"), "is null"),
+        (json_doc("\"extensions\": null"), "is null"),
+        (
+            json_doc("\"nodes\": {\"n\": {\"properties\": {\"p\": {\"one_of\": null}}}}"),
+            "is null",
+        ),
+        (
+            json_doc(
+                "\"nodes\": {\"n\": {}}, \"extensions\": {\"data_source_tables\": {\"t\": {\"source\": \"db\"}}, \"data_source_mappings\": {\"s\": [{\"type\": \"NODE\", \"node\": \"n\", \"table\": \"t\", \"properties\": {}, \"mode\": null}]}}",
+            ),
+            "is null",
+        ),
+    ];
+    for (index, (document, phrase)) in cases.iter().enumerate() {
+        let dir = copy(&format!("checkpoint-{index}"));
+        let before = bundle_files(&dir);
+        let error = import_ogs(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+        assert!(
+            error.to_string().contains(phrase),
+            "expected {phrase:?} in the refusal of {document}, got: {error}"
+        );
+        assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    }
+}
+
+#[test]
 fn data_source_refusals_name_their_rule_and_write_nothing() {
     let base = "\"nodes\": {\"n\": {\"label\": \"N\", \"properties\": {\"p\": {\"type\": \"STRING\"}}}}, \
                 \"relationships\": {\"r\": {\"type\": \"R\", \"from\": {\"node\": \"n\"}, \"to\": {\"node\": \"n\"}, \"properties\": {\"p\": {\"type\": \"STRING\"}}}}, ";
@@ -527,6 +580,22 @@ fn data_source_refusals_name_their_rule_and_write_nothing() {
             )),
             "does not define",
         ),
+    ];
+    for (index, (document, phrase)) in cases.iter().enumerate() {
+        let dir = copy(&format!("data-source-{index}"));
+        let before = bundle_files(&dir);
+        let error = import_ogs(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
+        assert!(
+            error.to_string().contains(phrase),
+            "expected {phrase:?} in the refusal of {document}, got: {error}"
+        );
+        assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    }
+}
+
+#[test]
+fn relationship_end_refusals_name_their_rule_and_write_nothing() {
+    let cases: Vec<(String, &str)> = vec![
         (
             json_doc(
                 "\"relationships\": {\"r\": {\"type\": \"R\", \"from\": {\"count\": 1, \"min_count\": 0}, \"to\": {}}}",
@@ -551,7 +620,7 @@ fn data_source_refusals_name_their_rule_and_write_nothing() {
         ),
     ];
     for (index, (document, phrase)) in cases.iter().enumerate() {
-        let dir = copy(&format!("data-source-{index}"));
+        let dir = copy(&format!("relationship-end-{index}"));
         let before = bundle_files(&dir);
         let error = import_ogs(&dir, document, ORIGIN, AT_ONE).expect_err("the import refuses");
         assert!(
@@ -842,4 +911,99 @@ fn hostile_documents_author_nothing_in_the_bundle() {
     assert!(report.passed());
     let registry_after = render_registry(&read_bundle(&dir), AT_ONE);
     assert_eq!(registry_before, registry_after, "the registry did not move");
+}
+
+#[test]
+fn fulltext_options_carry_the_schemas_own_member_names() {
+    let dir = copy("fulltext-options");
+    let document = json_doc(
+        "\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"FULLTEXT\", \"labels\": [\"N\"], \"properties\": [\"a\"], \"options\": {\"type\": \"FULLTEXT\", \"fulltext.eventually_consistent\": true, \"fulltext.eventually_consistent_apply_parallelism\": 2, \"fulltext.eventually_consistent_refresh_interval\": \"1m\", \"fulltext.eventually_consistent_refresh_parallelism\": 3, \"fulltext.eventually_consistent_index_update_queue_max_length\": 64}}}}}}",
+    );
+    let outcomes = import_ogs(&dir, &document, ORIGIN, AT_ONE).expect("the import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
+    let concept = read(&dir, "curated/case.md");
+    for line in [
+        "  - `fulltext.eventually_consistent`: true",
+        "  - `fulltext.eventually_consistent_apply_parallelism`: 2",
+        "  - `fulltext.eventually_consistent_refresh_interval`: 1m",
+        "  - `fulltext.eventually_consistent_refresh_parallelism`: 3",
+        "  - `fulltext.eventually_consistent_index_update_queue_max_length`: 64",
+    ] {
+        assert!(
+            concept.contains(line),
+            "the concept carries {line:?}, got:\n{concept}"
+        );
+    }
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
+fn nulls_in_nullable_members_read_as_not_standing() {
+    let dir = copy("nullable-nulls");
+    let document = json_doc(
+        "\"nodes\": {\"n\": {\"label\": null, \"properties\": {\"p\": {\"type\": \"STRING\", \"dimension\": null, \"must_exist\": null, \"name\": null}}, \"constraints\": {\"c\": {\"type\": \"UNIQUE\", \"properties\": [\"p\"], \"name\": null}}}}",
+    );
+    let outcomes = import_ogs(&dir, &document, ORIGIN, AT_ONE).expect("the import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
+    let concept = read(&dir, "curated/case.md");
+    assert!(
+        !concept.contains("- Label:"),
+        "the null label stands as no label, got:\n{concept}"
+    );
+    assert!(
+        !concept.contains("- Dimension:"),
+        "the null dimension stands as no dimension, got:\n{concept}"
+    );
+    assert!(
+        !concept.contains("- Must exist:"),
+        "the null flag stands as no flag, got:\n{concept}"
+    );
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
+fn a_deeply_nested_yaml_document_is_refused_and_writes_nothing() {
+    let dir = copy("deep-yaml");
+    let before = bundle_files(&dir);
+    let mut document = String::new();
+    for level in 0..200 {
+        document.push_str(&"  ".repeat(level));
+        document.push_str("key");
+        document.push_str(&level.to_string());
+        document.push_str(":\n");
+    }
+    let error = import_ogs(&dir, &document, ORIGIN, AT_ONE).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("nests past 128 levels"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn a_stored_copy_in_the_other_syntax_than_its_name_is_refused() {
+    let dir = copy("copy-syntax");
+    let as_json = "{\"schema\": \"https://neo4j.com/docs/ontology-graph-spec/1.0.0/schema.json\", \"version\": \"1\", \"id\": \"movies\"}";
+    import_ogs(&dir, as_json, "models/movies.json", AT_ONE).expect("the import lands");
+    let concept_before = read(&dir, "curated/movies.md");
+    let as_yaml = "schema: https://neo4j.com/docs/ontology-graph-spec/1.0.0/schema.json\nversion: 1\nid: movies\n";
+    fs::write(dir.join("curated/movies.ogs.json"), as_yaml).expect("swap the copy's bytes");
+    let before = bundle_files(&dir);
+    let error =
+        import_ogs(&dir, as_json, "models/movies.json", AT_TWO).expect_err("the re-import refuses");
+    assert!(
+        error.to_string().contains("other syntax than its name"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    assert_eq!(
+        fs::read(dir.join("curated/movies.ogs.json")).expect("the swapped copy"),
+        as_yaml.as_bytes(),
+        "the swapped copy stands untouched"
+    );
+    assert_eq!(
+        read(&dir, "curated/movies.md"),
+        concept_before,
+        "the concept stands untouched"
+    );
 }

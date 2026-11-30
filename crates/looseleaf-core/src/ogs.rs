@@ -355,13 +355,10 @@ fn sources_name(parsed: &frontmatter::Document, stored_rel: &str) -> bool {
     let Some(Value::List(entries)) = fm.get("sources") else {
         return false;
     };
-    entries.iter().any(|entry| {
-        let Value::Map(pairs) = entry else {
-            return false;
-        };
-        pairs.iter().any(|(key, value)| {
-            key == "resource" && matches!(value, Value::Scalar(text) if text == stored_rel)
-        })
+    entries.iter().any(|entry| match entry {
+        Value::Scalar(text) => text == stored_rel,
+        Value::Map(_) => entry.get("resource").and_then(Value::as_scalar) == Some(stored_rel),
+        Value::List(_) => false,
     })
 }
 
@@ -371,7 +368,11 @@ fn sources_name(parsed: &frontmatter::Document, stored_rel: &str) -> bool {
 /// standing and the changed path before it rewrites, so a concept
 /// a hand has edited since its import is never blessed or
 /// overwritten, and a stored copy left ahead of its concept by an
-/// interrupted write is refused loudly instead of certified.
+/// interrupted write is refused loudly instead of certified. The
+/// check first verifies the copy's own truth: the syntax its
+/// bytes determine must be the syntax its name claims, because a
+/// copy swapped for the other syntax's form of the same model
+/// renders the identical body and would otherwise be certified.
 fn check_body_untouched(
     stored: &str,
     standing_body: &str,
@@ -382,6 +383,22 @@ fn check_body_untouched(
             "the stored copy at {stored_rel} no longer parses, {error}"
         ))
     })?;
+    let named_syntax = if stored_rel.ends_with(".ogs.json") {
+        Some(Syntax::Json)
+    } else if stored_rel.ends_with(".ogs.yaml") {
+        Some(Syntax::Yaml)
+    } else {
+        None
+    };
+    if let Some(named) = named_syntax
+        && stored_model.syntax != named
+    {
+        return Err(invalid_input(format!(
+            "the stored copy at {stored_rel} stands in the other syntax than its name \
+             claims, and the import cannot tell what state the bundle is in; reconcile \
+             it by hand"
+        )));
+    }
     if body_in_file(&stored_model, stored_rel) != standing_body {
         return Err(invalid_input(format!(
             "the concept for the model {} has been edited since its import, and the \
@@ -965,9 +982,12 @@ fn parse_integer(text: &str) -> Option<i64> {
 // YAML form's null. In a JSON tree a scalar is text exactly when
 // its span opens with a quote; the bare token null is the null
 // kind and any other bare token is a non-string scalar carrying
-// its token. A null standing in an optional member counts as the
-// member not standing; a non-string scalar in a string position
-// refuses by name.
+// its token. A null standing in a member the format types as
+// nullable counts as the member not standing, and the typed
+// helpers take that nullability from their caller, because the
+// format types it member by member; a null standing anywhere
+// else refuses by name, as a non-string scalar in a string
+// position does.
 // ----------------------------------------------------------------
 
 /// A scalar's kind in its document's syntax.
@@ -1018,57 +1038,78 @@ fn text_of(node: &Node, syntax: Syntax, what: &str) -> Result<String, String> {
     }
 }
 
-/// An optional string member: absent and null both read as not
-/// standing, a string reads as its text, and a non-string scalar
-/// refuses by name.
+/// An optional string member: absent reads as not standing, a
+/// string reads as its text, and a non-string scalar refuses by
+/// name. A null reads as not standing only when `nullable`
+/// stands, the format typing this member as nullable; anywhere
+/// else a null refuses as a string position's null does.
 fn opt_text(
     entries: &[(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
+    nullable: bool,
 ) -> Result<Option<String>, String> {
     let Some(node) = child(entries, key) else {
         return Ok(None);
     };
     match scalar_kind(node, syntax, what)? {
         ScalarKind::Text(text) => Ok(Some(text.to_string())),
-        ScalarKind::Null => Ok(None),
+        ScalarKind::Null if nullable => Ok(None),
+        ScalarKind::Null => Err(format!("{what} is null, and the member takes a string")),
         ScalarKind::Token(token) => Err(format!(
             "{what} carries the value {token}, which is not a string"
         )),
     }
 }
 
-/// A required string member, present and non-empty.
+/// A required string member, present and non-empty. No required
+/// member is typed nullable, so a null reads as the member not
+/// standing and the refusal names it as missing.
 fn req_text(
     entries: &[(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
 ) -> Result<String, String> {
-    match opt_text(entries, key, syntax, what)? {
+    match opt_text(entries, key, syntax, what, true)? {
         Some(text) if !text.is_empty() => Ok(text),
         _ => Err(format!("{what} carries no {key}")),
     }
 }
 
-/// An optional integer member: absent and null read as not
-/// standing, an integer reads as its value, and anything else
-/// refuses by name.
+/// An optional integer member, read through its token form.
 fn opt_integer(
     entries: &[(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
+    nullable: bool,
 ) -> Result<Option<i64>, String> {
+    Ok(opt_integer_token(entries, key, syntax, what, nullable)?.map(|(_, value)| value))
+}
+
+/// An optional integer member, carried as its source token
+/// beside its parsed value: absent reads as not standing, an
+/// integer reads as itself in both forms, and anything else
+/// refuses by name. A null reads as not standing only when
+/// `nullable` stands.
+fn opt_integer_token(
+    entries: &[(String, Node)],
+    key: &str,
+    syntax: Syntax,
+    what: &str,
+    nullable: bool,
+) -> Result<Option<(String, i64)>, String> {
     let Some(node) = child(entries, key) else {
         return Ok(None);
     };
     match (syntax, scalar_kind(node, syntax, what)?) {
-        (_, ScalarKind::Null) => Ok(None),
+        (_, ScalarKind::Null) if nullable => Ok(None),
+        (_, ScalarKind::Null) => Err(format!("{what} is null, and the member takes an integer")),
         (Syntax::Yaml, ScalarKind::Text(text)) | (Syntax::Json, ScalarKind::Token(text)) => {
             match parse_integer(text) {
-                Some(value) => Ok(Some(value)),
+                Some(value) => Ok(Some((text.to_string(), value))),
                 None => Err(format!(
                     "{what} carries the value {text}, which is not an integer"
                 )),
@@ -1080,20 +1121,23 @@ fn opt_integer(
     }
 }
 
-/// An optional number member, carried as its source token: absent
-/// and null read as not standing, a number token reads as itself,
-/// and anything else refuses by name.
+/// An optional number member, carried as its source token:
+/// absent reads as not standing, a number token reads as itself,
+/// and anything else refuses by name. A null reads as not
+/// standing only when `nullable` stands.
 fn opt_number(
     entries: &[(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
+    nullable: bool,
 ) -> Result<Option<String>, String> {
     let Some(node) = child(entries, key) else {
         return Ok(None);
     };
     match (syntax, scalar_kind(node, syntax, what)?) {
-        (_, ScalarKind::Null) => Ok(None),
+        (_, ScalarKind::Null) if nullable => Ok(None),
+        (_, ScalarKind::Null) => Err(format!("{what} is null, and the member takes a number")),
         (Syntax::Yaml, ScalarKind::Text(text)) | (Syntax::Json, ScalarKind::Token(text)) => {
             if is_number_token(text) {
                 Ok(Some(text.to_string()))
@@ -1109,33 +1153,38 @@ fn opt_number(
     }
 }
 
-/// A required number member, carried as its source token.
+/// A required number member, carried as its source token. A
+/// null reads as the member not standing, as a required string
+/// member's null does, and the refusal names it as missing.
 fn req_number(
     entries: &[(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
 ) -> Result<String, String> {
-    match opt_number(entries, key, syntax, what)? {
+    match opt_number(entries, key, syntax, what, true)? {
         Some(token) => Ok(token),
         None => Err(format!("{what} carries no {key}")),
     }
 }
 
-/// An optional boolean member: absent and null read as not
-/// standing, the tokens true and false read as themselves, and
-/// anything else refuses by name.
+/// An optional boolean member: absent reads as not standing, the
+/// tokens true and false read as themselves, and anything else
+/// refuses by name. A null reads as not standing only when
+/// `nullable` stands.
 fn opt_bool(
     entries: &[(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
+    nullable: bool,
 ) -> Result<Option<bool>, String> {
     let Some(node) = child(entries, key) else {
         return Ok(None);
     };
     match (syntax, scalar_kind(node, syntax, what)?) {
-        (_, ScalarKind::Null) => Ok(None),
+        (_, ScalarKind::Null) if nullable => Ok(None),
+        (_, ScalarKind::Null) => Err(format!("{what} is null, and the member takes a boolean")),
         (Syntax::Yaml, ScalarKind::Text("true")) | (Syntax::Json, ScalarKind::Token("true")) => {
             Ok(Some(true))
         }
@@ -1148,20 +1197,25 @@ fn opt_bool(
     }
 }
 
-/// An optional list of strings: absent and null read as not
-/// standing, a sequence of strings reads as their texts, and a
-/// non-string entry refuses by name.
+/// An optional list of strings: absent reads as not standing, a
+/// sequence of strings reads as their texts, and a non-string
+/// entry refuses by name. A null reads as not standing only
+/// when `nullable` stands.
 fn opt_text_list(
     entries: &[(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
+    nullable: bool,
 ) -> Result<Option<Vec<String>>, String> {
     let Some(node) = child(entries, key) else {
         return Ok(None);
     };
     if matches!(scalar_kind(node, syntax, what), Ok(ScalarKind::Null)) {
-        return Ok(None);
+        if nullable {
+            return Ok(None);
+        }
+        return Err(format!("{what} is null, and the member takes a list"));
     }
     let Some(items) = node.as_list() else {
         return Err(format!("{what} is not a list"));
@@ -1173,14 +1227,16 @@ fn opt_text_list(
     Ok(Some(values))
 }
 
-/// A required list of strings, standing even when empty.
+/// A required list of strings, standing even when empty. A null
+/// reads as the member not standing, as a required string
+/// member's null does, and the refusal names it as missing.
 fn req_text_list(
     entries: &[(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
 ) -> Result<Vec<String>, String> {
-    match opt_text_list(entries, key, syntax, what)? {
+    match opt_text_list(entries, key, syntax, what, true)? {
         Some(values) => Ok(values),
         None => Err(format!("{what} carries no {key}")),
     }
@@ -1230,8 +1286,10 @@ fn check_names(values: &[String], what: &str) -> Result<(), String> {
 }
 
 /// The span of a custom member, which must stand as an object:
-/// absent and null read as not standing, an object reads as its
-/// exact source span, and any other shape refuses by name.
+/// absent reads as not standing, an object reads as its exact
+/// source span, and any other shape refuses by name, a null
+/// among them, because the format types no custom member as
+/// nullable.
 fn custom_span(
     entries: &[(String, Node)],
     syntax: Syntax,
@@ -1240,10 +1298,7 @@ fn custom_span(
     let Some(node) = child(entries, "custom") else {
         return Ok(None);
     };
-    if matches!(scalar_kind(node, syntax, what), Ok(ScalarKind::Null)) {
-        return Ok(None);
-    }
-    if node.as_map().is_none() {
+    if matches!(scalar_kind(node, syntax, what), Ok(ScalarKind::Null)) || node.as_map().is_none() {
         return Err(format!("the custom data of {what} is not an object"));
     }
     Ok(Some(node.span.clone()))
@@ -1326,8 +1381,10 @@ struct Property {
     id: String,
     /// The property's Neo4j type, when it stands.
     kind: Option<String>,
-    /// The property's dimension, when it stands.
-    dimension: Option<i64>,
+    /// The property's dimension, when it stands, carried as its
+    /// source token beside its parsed value: the rendering
+    /// prints the token and the rules read the value.
+    dimension: Option<(String, i64)>,
     /// The `must_exist` flag, when it stands.
     must_exist: Option<bool>,
     /// The unique flag, when it stands.
@@ -1451,12 +1508,15 @@ struct Target {
     node: Option<String>,
     /// The label the end names, when it names one.
     label: Option<String>,
-    /// The end's exact count, when it stands.
-    count: Option<i64>,
-    /// The end's minimum count, when it stands.
-    min_count: Option<i64>,
-    /// The end's maximum count, when it stands.
-    max_count: Option<i64>,
+    /// The end's exact count, when it stands, carried as its
+    /// source token beside its parsed value.
+    count: Option<(String, i64)>,
+    /// The end's minimum count, when it stands, in the same
+    /// two forms.
+    min_count: Option<(String, i64)>,
+    /// The end's maximum count, when it stands, in the same
+    /// two forms.
+    max_count: Option<(String, i64)>,
 }
 
 /// An extracted model extensions object.
@@ -1501,8 +1561,9 @@ struct Column {
     supported: Option<Vec<String>>,
     /// The column's nullable flag, when it stands.
     nullable: Option<bool>,
-    /// The column's dimension, when it stands.
-    dimension: Option<i64>,
+    /// The column's dimension, when it stands, carried as its
+    /// source token beside its parsed value.
+    dimension: Option<(String, i64)>,
     /// The column's custom data span, when it stands.
     custom: Option<String>,
 }
@@ -1584,19 +1645,26 @@ struct TargetMapping {
     properties: Vec<(String, String)>,
 }
 
-/// The entries of an optional mapping member: absent and null
-/// read as not standing.
+/// The entries of an optional mapping member: absent reads as
+/// not standing. A null reads as not standing only when
+/// `nullable` stands; no mapping member the format defines is
+/// typed nullable, so the callers pass it false and a null
+/// refuses by name.
 fn opt_map<'a>(
     entries: &'a [(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
+    nullable: bool,
 ) -> Result<Option<&'a [(String, Node)]>, String> {
     let Some(node) = child(entries, key) else {
         return Ok(None);
     };
     if matches!(scalar_kind(node, syntax, what), Ok(ScalarKind::Null)) {
-        return Ok(None);
+        if nullable {
+            return Ok(None);
+        }
+        return Err(format!("{what} is null, and the member takes a mapping"));
     }
     Ok(Some(entries_of(node, what)?))
 }
@@ -1609,22 +1677,23 @@ fn req_map<'a>(
     syntax: Syntax,
     what: &str,
 ) -> Result<&'a [(String, Node)], String> {
-    match opt_map(entries, key, syntax, what)? {
+    match opt_map(entries, key, syntax, what, true)? {
         Some(found) => Ok(found),
         None => Err(format!("{what} carries no {key}")),
     }
 }
 
 /// The entries of a map member of a model, a nodes or properties
-/// map and its kin: absent and null read as an empty map, and a
-/// standing member that is not a mapping refuses by name.
+/// map and its kin: absent reads as an empty map, a standing
+/// member that is not a mapping refuses by name, and a null
+/// refuses the same way, no map member being typed nullable.
 fn member_map<'a>(
     entries: &'a [(String, Node)],
     key: &str,
     syntax: Syntax,
     what: &str,
 ) -> Result<Vec<(&'a str, &'a Node)>, String> {
-    let Some(found) = opt_map(entries, key, syntax, what)? else {
+    let Some(found) = opt_map(entries, key, syntax, what, false)? else {
         return Ok(Vec::new());
     };
     Ok(found.iter().map(|(k, v)| (k.as_str(), v)).collect())
@@ -1639,7 +1708,7 @@ fn envelope_custom(
     syntax: Syntax,
     what: &str,
 ) -> Result<Option<String>, String> {
-    let Some(found) = opt_map(entries, key, syntax, what)? else {
+    let Some(found) = opt_map(entries, key, syntax, what, false)? else {
         return Ok(None);
     };
     check_closed(found, &["custom"], what)?;
@@ -1678,11 +1747,17 @@ fn extract_model(entries: &[(String, Node)], syntax: Syntax) -> Result<Model, St
     let version = req_text(entries, "version", syntax, "the model")?;
     let id = req_text(entries, "id", syntax, "the model")?;
     check_name(&id, "model id")?;
-    let name = opt_text(entries, "name", syntax, "the model's name")?;
+    let name = opt_text(entries, "name", syntax, "the model's name", false)?;
     if let Some(name) = &name {
         check_cap(name, 256, "the model's name")?;
     }
-    let description = opt_text(entries, "description", syntax, "the model's description")?;
+    let description = opt_text(
+        entries,
+        "description",
+        syntax,
+        "the model's description",
+        false,
+    )?;
     if let Some(description) = &description {
         check_cap(description, 65_536, "the model's description")?;
     }
@@ -1701,7 +1776,13 @@ fn extract_model(entries: &[(String, Node)], syntax: Syntax) -> Result<Model, St
         check_name(key, "relationship id")?;
         relationships.push(extract_relationship(key, node, syntax)?);
     }
-    let extensions = match opt_map(entries, "extensions", syntax, "the model's extensions")? {
+    let extensions = match opt_map(
+        entries,
+        "extensions",
+        syntax,
+        "the model's extensions",
+        false,
+    )? {
         Some(found) => Some(extract_model_extensions(found, syntax)?),
         None => None,
     };
@@ -1738,11 +1819,23 @@ fn extract_node(id: &str, node: &Node, syntax: Syntax) -> Result<NodeDef, String
         ],
         &what,
     )?;
-    let label = opt_text(entries, "label", syntax, &format!("the label of {what}"))?;
+    let label = opt_text(
+        entries,
+        "label",
+        syntax,
+        &format!("the label of {what}"),
+        true,
+    )?;
     if let Some(label) = &label {
         check_name(label, "label")?;
     }
-    let labels = match opt_map(entries, "labels", syntax, &format!("the labels of {what}"))? {
+    let labels = match opt_map(
+        entries,
+        "labels",
+        syntax,
+        &format!("the labels of {what}"),
+        false,
+    )? {
         Some(found) => Some(extract_labels(found, syntax, &what)?),
         None => None,
     };
@@ -1803,6 +1896,7 @@ fn extract_labels(
         "identifier",
         syntax,
         &format!("the identifier of {what}"),
+        true,
     )?;
     if let Some(identifier) = &identifier {
         check_name(identifier, "label")?;
@@ -1812,6 +1906,7 @@ fn extract_labels(
         "implied",
         syntax,
         &format!("the implied labels of {owner}"),
+        false,
     )?
     .unwrap_or_default();
     check_no_repeat(&implied, &format!("the implied labels of {owner}"))?;
@@ -1821,6 +1916,7 @@ fn extract_labels(
         "optional",
         syntax,
         &format!("the optional labels of {owner}"),
+        false,
     )?
     .unwrap_or_default();
     check_no_repeat(&optional, &format!("the optional labels of {owner}"))?;
@@ -1856,6 +1952,7 @@ fn extract_meaning(
         "description",
         syntax,
         &format!("the description of {what}"),
+        false,
     )?;
     if let Some(description) = &description {
         check_cap(description, 1024, &format!("the description of {what}"))?;
@@ -1865,6 +1962,7 @@ fn extract_meaning(
         "aliases",
         syntax,
         &format!("the aliases of {what}"),
+        false,
     )?
     .unwrap_or_default();
     check_no_repeat(&aliases, &format!("the aliases of {what}"))?;
@@ -1874,8 +1972,55 @@ fn extract_meaning(
         "reference",
         syntax,
         &format!("the reference of {what}"),
+        false,
     )?;
     Ok((description, aliases, reference))
+}
+
+/// The three constraint flags a property carries, gathered by
+/// `extract_property_flags` so the property read stands shorter.
+struct PropertyFlags {
+    /// The `must_exist` flag, when it stands.
+    must_exist: Option<bool>,
+    /// The unique flag, when it stands.
+    unique: Option<bool>,
+    /// The key flag, when it stands.
+    key: Option<bool>,
+}
+
+/// Extract a property's three constraint flags, each typed
+/// nullable by the format.
+fn extract_property_flags(
+    entries: &[(String, Node)],
+    syntax: Syntax,
+    what: &str,
+) -> Result<PropertyFlags, String> {
+    let must_exist = opt_bool(
+        entries,
+        "must_exist",
+        syntax,
+        &format!("the must_exist flag of {what}"),
+        true,
+    )?;
+    let unique = opt_bool(
+        entries,
+        "unique",
+        syntax,
+        &format!("the unique flag of {what}"),
+        true,
+    )?;
+    let key = opt_bool(
+        entries,
+        "key",
+        syntax,
+        &format!("the key flag of {what}"),
+        true,
+    )?;
+    Ok(PropertyFlags {
+        must_exist,
+        unique,
+        key,
+    })
 }
 
 /// Extract one property of a node or a relationship.
@@ -1900,7 +2045,13 @@ fn extract_property(id: &str, node: &Node, syntax: Syntax) -> Result<Property, S
         ],
         &what,
     )?;
-    let property_type = opt_text(entries, "type", syntax, &format!("the type of {what}"))?;
+    let property_type = opt_text(
+        entries,
+        "type",
+        syntax,
+        &format!("the type of {what}"),
+        false,
+    )?;
     if let Some(kind) = &property_type
         && !NEO4J_TYPES.contains(&kind.as_str())
     {
@@ -1908,26 +2059,21 @@ fn extract_property(id: &str, node: &Node, syntax: Syntax) -> Result<Property, S
             "{what} carries the type {kind}, which is not a Neo4j type the format defines"
         ));
     }
-    let dimension = opt_integer(
+    let dimension = opt_integer_token(
         entries,
         "dimension",
         syntax,
         &format!("the dimension of {what}"),
+        true,
     )?;
-    let must_exist = opt_bool(
+    let flags = extract_property_flags(entries, syntax, &what)?;
+    let name = opt_text(
         entries,
-        "must_exist",
+        "name",
         syntax,
-        &format!("the must_exist flag of {what}"),
+        &format!("the name of {what}"),
+        true,
     )?;
-    let unique = opt_bool(
-        entries,
-        "unique",
-        syntax,
-        &format!("the unique flag of {what}"),
-    )?;
-    let key = opt_bool(entries, "key", syntax, &format!("the key flag of {what}"))?;
-    let name = opt_text(entries, "name", syntax, &format!("the name of {what}"))?;
     if let Some(name) = &name {
         check_cap(name, 256, &format!("the name of {what}"))?;
         check_name(name, "property name")?;
@@ -1938,13 +2084,18 @@ fn extract_property(id: &str, node: &Node, syntax: Syntax) -> Result<Property, S
         "pattern",
         syntax,
         &format!("the pattern of {what}"),
+        false,
     )?;
     let one_of = opt_text_list(
         entries,
         "one_of",
         syntax,
         &format!("the one_of list of {what}"),
+        false,
     )?;
+    if let Some(values) = &one_of {
+        check_names(values, "one_of entry")?;
+    }
     if pattern.is_some() && one_of.is_some() {
         return Err(format!(
             "{what} carries both a pattern and a one_of list, and a property carries at most one of them"
@@ -1960,9 +2111,9 @@ fn extract_property(id: &str, node: &Node, syntax: Syntax) -> Result<Property, S
         id: id.to_string(),
         kind: property_type,
         dimension,
-        must_exist,
-        unique,
-        key,
+        must_exist: flags.must_exist,
+        unique: flags.unique,
+        key: flags.key,
         name,
         description,
         aliases,
@@ -2003,9 +2154,16 @@ fn extract_constraint(id: &str, node: &Node, syntax: Syntax) -> Result<Constrain
             properties.len()
         ));
     }
-    let name = opt_text(entries, "name", syntax, &format!("the name of {what}"))?;
+    let name = opt_text(
+        entries,
+        "name",
+        syntax,
+        &format!("the name of {what}"),
+        true,
+    )?;
     if let Some(name) = &name {
         check_cap(name, 800, &format!("the name of {what}"))?;
+        check_name(name, "constraint name")?;
     }
     let custom = envelope_custom(
         entries,
@@ -2040,7 +2198,7 @@ fn extract_node_extensions(
     owner: &str,
 ) -> Result<NodeExtensions, String> {
     let what = format!("the extensions of {owner}");
-    let Some(found) = opt_map(entries, "extensions", syntax, &what)? else {
+    let Some(found) = opt_map(entries, "extensions", syntax, &what, false)? else {
         return Ok(NodeExtensions {
             indexes: Vec::new(),
             display: None,
@@ -2053,7 +2211,13 @@ fn extract_node_extensions(
         check_name(key, "index id")?;
         indexes.push(extract_index(key, item, syntax, true)?);
     }
-    let display = match opt_map(found, "display", syntax, &format!("the display of {owner}"))? {
+    let display = match opt_map(
+        found,
+        "display",
+        syntax,
+        &format!("the display of {owner}"),
+        false,
+    )? {
         Some(display_entries) => Some(extract_display(display_entries, syntax, owner)?),
         None => None,
     };
@@ -2065,16 +2229,27 @@ fn extract_node_extensions(
     })
 }
 
+/// A relationship's extracted extensions envelope.
+struct RelationshipExtensions {
+    /// The envelope's indexes.
+    indexes: Vec<Index>,
+    /// The envelope's custom data span, when it stands.
+    custom: Option<String>,
+}
+
 /// Extract a relationship's extensions envelope: its indexes and
 /// its custom span.
 fn extract_relationship_extensions(
     entries: &[(String, Node)],
     syntax: Syntax,
     owner: &str,
-) -> Result<(Vec<Index>, Option<String>), String> {
+) -> Result<RelationshipExtensions, String> {
     let what = format!("the extensions of {owner}");
-    let Some(found) = opt_map(entries, "extensions", syntax, &what)? else {
-        return Ok((Vec::new(), None));
+    let Some(found) = opt_map(entries, "extensions", syntax, &what, false)? else {
+        return Ok(RelationshipExtensions {
+            indexes: Vec::new(),
+            custom: None,
+        });
     };
     check_closed(found, &["indexes", "custom"], &what)?;
     let mut indexes = Vec::new();
@@ -2083,7 +2258,7 @@ fn extract_relationship_extensions(
         indexes.push(extract_index(key, item, syntax, false)?);
     }
     let custom = custom_span(found, syntax, &what)?;
-    Ok((indexes, custom))
+    Ok(RelationshipExtensions { indexes, custom })
 }
 
 /// Extract one index of a node or a relationship; a node index
@@ -2136,13 +2311,21 @@ fn extract_index(
         "options",
         syntax,
         &format!("the options of {what}"),
+        false,
     )? {
         Some(found) => Some(extract_options(found, syntax, &what, &index_type)?),
         None => None,
     };
-    let name = opt_text(entries, "name", syntax, &format!("the name of {what}"))?;
+    let name = opt_text(
+        entries,
+        "name",
+        syntax,
+        &format!("the name of {what}"),
+        true,
+    )?;
     if let Some(name) = &name {
         check_cap(name, 800, &format!("the name of {what}"))?;
+        check_name(name, "index name")?;
     }
     let custom = custom_span(entries, syntax, &what)?;
     Ok(Index {
@@ -2156,40 +2339,62 @@ fn extract_index(
     })
 }
 
-/// The member kinds of one options definition: each member the
-/// definition admits and the kind it types the member's value as.
-fn options_def(options_type: &str) -> Option<Vec<(&'static str, OptKind)>> {
+/// The members of one options definition: each member the
+/// definition admits, the kind it types the member's value as,
+/// and whether it types the member as nullable, the three read
+/// from the published schema's own definitions.
+fn options_def(options_type: &str) -> Option<Vec<(&'static str, OptKind, bool)>> {
     let def = match options_type {
         "FULLTEXT" => vec![
-            ("type", OptKind::Text),
-            ("fulltext.analyzer", OptKind::Text),
-            ("fulltext.default_analyzer", OptKind::Text),
-            ("fulltext.eventually_consistent", OptKind::Bool),
-            ("fulltext.apply_parallelism", OptKind::Integer),
-            ("fulltext.refresh_interval", OptKind::Text),
-            ("fulltext.refresh_parallelism", OptKind::Integer),
-            ("fulltext.index_update_queue_max_length", OptKind::Integer),
+            ("type", OptKind::Text, false),
+            ("fulltext.analyzer", OptKind::Text, true),
+            ("fulltext.default_analyzer", OptKind::Text, false),
+            ("fulltext.eventually_consistent", OptKind::Bool, false),
+            (
+                "fulltext.eventually_consistent_apply_parallelism",
+                OptKind::Integer,
+                false,
+            ),
+            (
+                "fulltext.eventually_consistent_refresh_interval",
+                OptKind::Text,
+                false,
+            ),
+            (
+                "fulltext.eventually_consistent_refresh_parallelism",
+                OptKind::Integer,
+                false,
+            ),
+            (
+                "fulltext.eventually_consistent_index_update_queue_max_length",
+                OptKind::Integer,
+                false,
+            ),
         ],
         "POINT" => vec![
-            ("type", OptKind::Text),
-            ("spatial.wgs-84.min", OptKind::Numbers),
-            ("spatial.wgs-84.max", OptKind::Numbers),
-            ("spatial.wgs-84-3d.min", OptKind::Numbers),
-            ("spatial.wgs-84-3d.max", OptKind::Numbers),
-            ("spatial.cartesian.min", OptKind::Numbers),
-            ("spatial.cartesian.max", OptKind::Numbers),
-            ("spatial.cartesian-3d.min", OptKind::Numbers),
-            ("spatial.cartesian-3d.max", OptKind::Numbers),
+            ("type", OptKind::Text, false),
+            ("spatial.wgs-84.min", OptKind::Numbers, false),
+            ("spatial.wgs-84.max", OptKind::Numbers, false),
+            ("spatial.wgs-84-3d.min", OptKind::Numbers, false),
+            ("spatial.wgs-84-3d.max", OptKind::Numbers, false),
+            ("spatial.cartesian.min", OptKind::Numbers, false),
+            ("spatial.cartesian.max", OptKind::Numbers, false),
+            ("spatial.cartesian-3d.min", OptKind::Numbers, false),
+            ("spatial.cartesian-3d.max", OptKind::Numbers, false),
         ],
         "VECTOR" => vec![
-            ("type", OptKind::Text),
-            ("vector.dimensions", OptKind::Integer),
-            ("vector.similarity_function", OptKind::Text),
-            ("vector.default_search_expansion_factor", OptKind::Number),
-            ("vector.quantization.enabled", OptKind::Bool),
-            ("vector.quantization.type", OptKind::Text),
-            ("vector.hnsw.m", OptKind::Integer),
-            ("vector.hnsw.ef_construction", OptKind::Integer),
+            ("type", OptKind::Text, false),
+            ("vector.dimensions", OptKind::Integer, true),
+            ("vector.similarity_function", OptKind::Text, false),
+            (
+                "vector.default_search_expansion_factor",
+                OptKind::Number,
+                true,
+            ),
+            ("vector.quantization.enabled", OptKind::Bool, false),
+            ("vector.quantization.type", OptKind::Text, false),
+            ("vector.hnsw.m", OptKind::Integer, false),
+            ("vector.hnsw.ef_construction", OptKind::Integer, false),
         ],
         _ => return None,
     };
@@ -2231,21 +2436,24 @@ fn extract_options(
             "the format defines no options for an index of type {index_type}"
         ));
     };
-    let allowed: Vec<&str> = def.iter().map(|(key, _)| *key).collect();
+    let allowed: Vec<&str> = def.iter().map(|(key, _, _)| *key).collect();
     check_closed(entries, &allowed, &what)?;
     let mut values = Vec::new();
     for (key, node) in entries {
         if key == "type" {
             continue;
         }
-        let Some(kind) = def
-            .iter()
-            .find(|(member, _)| *member == key.as_str())
-            .map(|(_, kind)| *kind)
+        // The closedness check above has refused every key
+        // outside the definition, so the lookup cannot miss; a
+        // miss would refuse with the closedness refusal rather
+        // than pass in silence.
+        let Some(&(_, kind, nullable)) = def.iter().find(|(member, _, _)| *member == key.as_str())
         else {
-            continue;
+            return Err(format!(
+                "{what} carries the member {key}, which the format does not define for it"
+            ));
         };
-        if let Some(value) = opt_value(node, kind, syntax, &what)? {
+        if let Some(value) = opt_value(node, kind, syntax, &what, nullable)? {
             values.push((key.clone(), value));
         }
     }
@@ -2256,16 +2464,22 @@ fn extract_options(
 }
 
 /// Read one options member's value in the kind its definition
-/// types it as; a null reads as the member not standing.
+/// types it as; a null reads as the member not standing only
+/// when the definition types the member as nullable, and
+/// refuses by name anywhere else.
 fn opt_value(
     node: &Node,
     kind: OptKind,
     syntax: Syntax,
     what: &str,
+    nullable: bool,
 ) -> Result<Option<OptValue>, String> {
     if matches!(kind, OptKind::Numbers) {
         if matches!(scalar_kind(node, syntax, what), Ok(ScalarKind::Null)) {
-            return Ok(None);
+            if nullable {
+                return Ok(None);
+            }
+            return Err(format!("{what} carry a null, which is not a list"));
         }
         let Some(items) = node.as_list() else {
             return Err(format!("{what} carry a member that is not a list"));
@@ -2297,7 +2511,8 @@ fn opt_value(
     let scalar = scalar_kind(node, syntax, what)?;
     if matches!(kind, OptKind::Text) {
         return match scalar {
-            ScalarKind::Null => Ok(None),
+            ScalarKind::Null if nullable => Ok(None),
+            ScalarKind::Null => Err(format!("{what} carry a null, which is not a string")),
             ScalarKind::Text(text) => Ok(Some(OptValue::Text(text.to_string()))),
             ScalarKind::Token(token) => Err(format!(
                 "{what} carry the value {token}, which is not a string"
@@ -2305,7 +2520,20 @@ fn opt_value(
         };
     }
     let typed_text = match (syntax, scalar) {
-        (_, ScalarKind::Null) => return Ok(None),
+        (_, ScalarKind::Null) => {
+            if nullable {
+                return Ok(None);
+            }
+            let kind_name = match kind {
+                OptKind::Integer => "an integer",
+                OptKind::Bool => "a boolean",
+                OptKind::Number => "a number",
+                OptKind::Text | OptKind::Numbers => {
+                    unreachable!("the text and numbers kinds read above")
+                }
+            };
+            return Err(format!("{what} carry a null, which is not {kind_name}"));
+        }
         (Syntax::Yaml, ScalarKind::Text(text)) | (Syntax::Json, ScalarKind::Token(text)) => text,
         (_, ScalarKind::Text(text) | ScalarKind::Token(text)) => {
             return Err(format!(
@@ -2355,7 +2583,13 @@ fn extract_display(
     check_closed(entries, &["x", "y", "colour", "custom"], &what)?;
     let x = req_number(entries, "x", syntax, &what)?;
     let y = req_number(entries, "y", syntax, &what)?;
-    let colour = opt_text(entries, "colour", syntax, &format!("the colour of {what}"))?;
+    let colour = opt_text(
+        entries,
+        "colour",
+        syntax,
+        &format!("the colour of {what}"),
+        true,
+    )?;
     let custom = custom_span(entries, syntax, &what)?;
     Ok(Display {
         x,
@@ -2410,7 +2644,9 @@ fn extract_relationship(id: &str, node: &Node, syntax: Syntax) -> Result<Relatio
         check_name(key, "constraint id")?;
         constraints.push(extract_constraint(key, item, syntax)?);
     }
-    let (indexes, extensions_custom) = extract_relationship_extensions(entries, syntax, &what)?;
+    let extensions = extract_relationship_extensions(entries, syntax, &what)?;
+    let indexes = extensions.indexes;
+    let extensions_custom = extensions.custom;
     let (description, aliases, reference) = extract_meaning(entries, syntax, &what)?;
     Ok(RelationshipDef {
         id: id.to_string(),
@@ -2440,26 +2676,46 @@ fn extract_target(
         &["node", "label", "count", "min_count", "max_count"],
         what,
     )?;
-    let node = opt_text(entries, "node", syntax, &format!("the node of {what}"))?;
+    let node = opt_text(
+        entries,
+        "node",
+        syntax,
+        &format!("the node of {what}"),
+        false,
+    )?;
     if let Some(node) = &node {
         check_name(node, "node id")?;
     }
-    let label = opt_text(entries, "label", syntax, &format!("the label of {what}"))?;
+    let label = opt_text(
+        entries,
+        "label",
+        syntax,
+        &format!("the label of {what}"),
+        false,
+    )?;
     if let Some(label) = &label {
         check_name(label, "label")?;
     }
-    let count = opt_integer(entries, "count", syntax, &format!("the count of {what}"))?;
-    let min_count = opt_integer(
+    let count = opt_integer_token(
+        entries,
+        "count",
+        syntax,
+        &format!("the count of {what}"),
+        true,
+    )?;
+    let min_count = opt_integer_token(
         entries,
         "min_count",
         syntax,
         &format!("the minimum count of {what}"),
+        true,
     )?;
-    let max_count = opt_integer(
+    let max_count = opt_integer_token(
         entries,
         "max_count",
         syntax,
         &format!("the maximum count of {what}"),
+        true,
     )?;
     if count.is_some() && (min_count.is_some() || max_count.is_some()) {
         return Err(format!(
@@ -2467,9 +2723,9 @@ fn extract_target(
         ));
     }
     for (value, member) in [
-        (count, "count"),
-        (min_count, "minimum count"),
-        (max_count, "maximum count"),
+        (count.as_ref().map(|(_, value)| *value), "count"),
+        (min_count.as_ref().map(|(_, value)| *value), "minimum count"),
+        (max_count.as_ref().map(|(_, value)| *value), "maximum count"),
     ] {
         if let Some(value) = value
             && value < 0
@@ -2479,7 +2735,7 @@ fn extract_target(
             ));
         }
     }
-    if let (Some(minimum), Some(maximum)) = (min_count, max_count)
+    if let (Some((_, minimum)), Some((_, maximum))) = (&min_count, &max_count)
         && minimum > maximum
     {
         return Err(format!(
@@ -2525,10 +2781,6 @@ fn extract_model_extensions(
     )? {
         check_name(key, "mapping set")?;
         let what = format!("mapping set {key}");
-        if matches!(scalar_kind(node, syntax, &what), Ok(ScalarKind::Null)) {
-            mapping_sets.push((key.to_string(), Vec::new()));
-            continue;
-        }
         let Some(items) = node.as_list() else {
             return Err(format!("{what} is not a list"));
         };
@@ -2564,9 +2816,7 @@ fn extract_table(id: &str, node: &Node, syntax: Syntax) -> Result<Table, String>
     let source = req_text(entries, "source", syntax, &what)?;
     check_name(&source, "table source")?;
     let mut columns = Vec::new();
-    if let Some(found) = child(entries, "columns")
-        && !matches!(scalar_kind(found, syntax, &what), Ok(ScalarKind::Null))
-    {
+    if let Some(found) = child(entries, "columns") {
         let Some(items) = found.as_list() else {
             return Err(format!("the columns of {what} are not a list"));
         };
@@ -2579,6 +2829,7 @@ fn extract_table(id: &str, node: &Node, syntax: Syntax) -> Result<Table, String>
         "primary_keys",
         syntax,
         &format!("the primary keys of {what}"),
+        false,
     )?
     .unwrap_or_default();
     check_names(&primary_keys, "column name")?;
@@ -2621,17 +2872,36 @@ fn extract_column(node: &Node, syntax: Syntax, owner: &str) -> Result<Column, St
         ],
         &what,
     )?;
-    let name = opt_text(entries, "name", syntax, &format!("the name of {what}"))?;
+    let name = opt_text(
+        entries,
+        "name",
+        syntax,
+        &format!("the name of {what}"),
+        false,
+    )?;
     if let Some(name) = &name {
         check_name(name, "column name")?;
     }
-    let column_type = opt_text(entries, "type", syntax, &format!("the type of {what}"))?;
-    let size = opt_integer(entries, "size", syntax, &format!("the size of {what}"))?;
+    let column_type = opt_text(
+        entries,
+        "type",
+        syntax,
+        &format!("the type of {what}"),
+        false,
+    )?;
+    let size = opt_integer(
+        entries,
+        "size",
+        syntax,
+        &format!("the size of {what}"),
+        false,
+    )?;
     let suggested = opt_text(
         entries,
         "suggested",
         syntax,
         &format!("the suggested type of {what}"),
+        false,
     )?;
     if let Some(kind) = &suggested
         && !NEO4J_TYPES.contains(&kind.as_str())
@@ -2645,6 +2915,7 @@ fn extract_column(node: &Node, syntax: Syntax, owner: &str) -> Result<Column, St
         "supported",
         syntax,
         &format!("the supported types of {what}"),
+        false,
     )?;
     if let Some(kinds) = &supported {
         for kind in kinds {
@@ -2661,12 +2932,14 @@ fn extract_column(node: &Node, syntax: Syntax, owner: &str) -> Result<Column, St
         "nullable",
         syntax,
         &format!("the nullable flag of {what}"),
+        false,
     )?;
-    let dimension = opt_integer(
+    let dimension = opt_integer_token(
         entries,
         "dimension",
         syntax,
         &format!("the dimension of {what}"),
+        true,
     )?;
     let custom = custom_span(entries, syntax, &what)?;
     Ok(Column {
@@ -2714,6 +2987,7 @@ fn extract_foreign_key(id: &str, node: &Node, syntax: Syntax) -> Result<ForeignK
         "columns",
         syntax,
         &format!("the reference columns of {what}"),
+        false,
     )?
     .unwrap_or_default();
     check_names(&references_columns, "column name")?;
@@ -2740,7 +3014,7 @@ fn extract_property_mappings(
     let found = if required {
         Some(req_map(entries, "properties", syntax, what)?)
     } else {
-        opt_map(entries, "properties", syntax, what)?
+        opt_map(entries, "properties", syntax, what, false)?
     };
     let Some(found) = found else {
         return Ok(Vec::new());
@@ -2765,7 +3039,13 @@ fn extract_target_mapping(
     what: &str,
 ) -> Result<TargetMapping, String> {
     check_closed(entries, &["label", "properties"], what)?;
-    let label = opt_text(entries, "label", syntax, &format!("the label of {what}"))?;
+    let label = opt_text(
+        entries,
+        "label",
+        syntax,
+        &format!("the label of {what}"),
+        false,
+    )?;
     if let Some(label) = &label {
         check_name(label, "label")?;
     }
@@ -2794,7 +3074,13 @@ fn extract_mapping(node: &Node, syntax: Syntax) -> Result<Mapping, String> {
     let parts = extract_mapping_parts(entries, kind, syntax, &what)?;
     let table = req_text(entries, "table", syntax, &what)?;
     check_name(&table, "table id")?;
-    let mode = opt_text(entries, "mode", syntax, &format!("the mode of {what}"))?;
+    let mode = opt_text(
+        entries,
+        "mode",
+        syntax,
+        &format!("the mode of {what}"),
+        false,
+    )?;
     if let Some(mode) = &mode
         && !MAPPING_MODES.contains(&mode.as_str())
     {
@@ -2807,12 +3093,13 @@ fn extract_mapping(node: &Node, syntax: Syntax) -> Result<Mapping, String> {
         "match_label",
         syntax,
         &format!("the match label of {what}"),
+        true,
     )?;
     if let Some(match_label) = &match_label {
         check_name(match_label, "label")?;
     }
-    let key =
-        opt_text_list(entries, "key", syntax, &format!("the key of {what}"))?.unwrap_or_default();
+    let key = opt_text_list(entries, "key", syntax, &format!("the key of {what}"), false)?
+        .unwrap_or_default();
     check_no_repeat(&key, &format!("the key of {what}"))?;
     check_names(&key, "property id")?;
     let depends_on = opt_text(
@@ -2820,8 +3107,9 @@ fn extract_mapping(node: &Node, syntax: Syntax) -> Result<Mapping, String> {
         "depends_on",
         syntax,
         &format!("the depends_on of {what}"),
+        false,
     )?;
-    let mapping_id = opt_text(entries, "id", syntax, &format!("the id of {what}"))?;
+    let mapping_id = opt_text(entries, "id", syntax, &format!("the id of {what}"), false)?;
     Ok(Mapping {
         kind,
         node: parts.node,
@@ -2980,12 +3268,26 @@ fn validate_model(model: &Model) -> Result<(), String> {
             .iter()
             .map(|property| property.id.as_str())
             .collect();
-        validate_constraints(
-            &node.constraints,
+        validate_property_references(
+            &node
+                .constraints
+                .iter()
+                .map(|constraint| (constraint.id.as_str(), constraint.properties.as_slice()))
+                .collect::<Vec<_>>(),
             &property_ids,
             &format!("node {}", node.id),
+            "constraint",
         )?;
-        validate_indexes(&node.indexes, &property_ids, &format!("node {}", node.id))?;
+        validate_property_references(
+            &node
+                .indexes
+                .iter()
+                .map(|index| (index.id.as_str(), index.properties.as_slice()))
+                .collect::<Vec<_>>(),
+            &property_ids,
+            &format!("node {}", node.id),
+            "index",
+        )?;
     }
     for relationship in &model.relationships {
         for (end, side) in [(&relationship.from, "from"), (&relationship.to, "to")] {
@@ -3003,15 +3305,25 @@ fn validate_model(model: &Model) -> Result<(), String> {
             .iter()
             .map(|property| property.id.as_str())
             .collect();
-        validate_constraints(
-            &relationship.constraints,
+        validate_property_references(
+            &relationship
+                .constraints
+                .iter()
+                .map(|constraint| (constraint.id.as_str(), constraint.properties.as_slice()))
+                .collect::<Vec<_>>(),
             &property_ids,
             &format!("relationship {}", relationship.id),
+            "constraint",
         )?;
-        validate_indexes(
-            &relationship.indexes,
+        validate_property_references(
+            &relationship
+                .indexes
+                .iter()
+                .map(|index| (index.id.as_str(), index.properties.as_slice()))
+                .collect::<Vec<_>>(),
             &property_ids,
             &format!("relationship {}", relationship.id),
+            "index",
         )?;
     }
     if let Some(extensions) = &model.extensions {
@@ -3020,35 +3332,24 @@ fn validate_model(model: &Model) -> Result<(), String> {
     Ok(())
 }
 
-/// Check the constraints of one node or relationship against its
-/// property ids, the rules page's second and third rules.
-fn validate_constraints(
-    constraints: &[Constraint],
+/// Check the constraints or the indexes of one node or
+/// relationship against its property ids, the rules page's
+/// second to fifth rules: every property a constraint or an
+/// index names is one the owner declares. The pairs carry each
+/// construct's id beside its properties, and `noun` names the
+/// construct in the refusal, so the two rules share one body
+/// and cannot drift apart.
+fn validate_property_references(
+    references: &[(&str, &[String])],
     property_ids: &[&str],
     owner: &str,
+    noun: &str,
 ) -> Result<(), String> {
-    for constraint in constraints {
-        for property in &constraint.properties {
+    for (id, properties) in references {
+        for property in *properties {
             if !property_ids.contains(&property.as_str()) {
                 return Err(format!(
-                    "the constraint {} of {owner} names the property {property}, which {owner} does not declare",
-                    constraint.id
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Check the indexes of one node or relationship against its
-/// property ids, the rules page's fourth and fifth rules.
-fn validate_indexes(indexes: &[Index], property_ids: &[&str], owner: &str) -> Result<(), String> {
-    for index in indexes {
-        for property in &index.properties {
-            if !property_ids.contains(&property.as_str()) {
-                return Err(format!(
-                    "the index {} of {owner} names the property {property}, which {owner} does not declare",
-                    index.id
+                    "the {noun} {id} of {owner} names the property {property}, which {owner} does not declare"
                 ));
             }
         }
@@ -3329,8 +3630,8 @@ fn render_property(lines: &mut Vec<String>, property: &Property) {
     if let Some(kind) = &property.kind {
         lines.push(format!("- Type: {kind}"));
     }
-    if let Some(dimension) = property.dimension {
-        lines.push(format!("- Dimension: {dimension}"));
+    if let Some((token, _)) = &property.dimension {
+        lines.push(format!("- Dimension: {token}"));
     }
     if let Some(flag) = property.must_exist {
         lines.push(format!("- Must exist: {flag}"));
@@ -3496,16 +3797,16 @@ fn render_target(lines: &mut Vec<String>, label: &str, target: &Target) {
         lines.push(format!("  - Label: `{label}`"));
         any = true;
     }
-    if let Some(count) = target.count {
-        lines.push(format!("  - Count: {count}"));
+    if let Some((token, _)) = &target.count {
+        lines.push(format!("  - Count: {token}"));
         any = true;
     }
-    if let Some(minimum) = target.min_count {
-        lines.push(format!("  - Min count: {minimum}"));
+    if let Some((token, _)) = &target.min_count {
+        lines.push(format!("  - Min count: {token}"));
         any = true;
     }
-    if let Some(maximum) = target.max_count {
-        lines.push(format!("  - Max count: {maximum}"));
+    if let Some((token, _)) = &target.max_count {
+        lines.push(format!("  - Max count: {token}"));
         any = true;
     }
     if !any {
@@ -3585,8 +3886,8 @@ fn render_column(lines: &mut Vec<String>, column: &Column) {
     if let Some(nullable) = column.nullable {
         lines.push(format!("- Nullable: {nullable}"));
     }
-    if let Some(dimension) = column.dimension {
-        lines.push(format!("- Dimension: {dimension}"));
+    if let Some((token, _)) = &column.dimension {
+        lines.push(format!("- Dimension: {token}"));
     }
     if let Some(span) = &column.custom {
         render_custom(lines, span);

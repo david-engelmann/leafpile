@@ -1041,3 +1041,22 @@ semantic_model:
         "the valid first model was not written"
     );
 }
+
+#[test]
+fn a_deeply_nested_yaml_document_is_refused_and_writes_nothing() {
+    let dir = copy("deep-yaml");
+    let before = bundle_files(&dir);
+    let mut document = String::new();
+    for level in 0..200 {
+        document.push_str(&"  ".repeat(level));
+        document.push_str("key");
+        document.push_str(&level.to_string());
+        document.push_str(":\n");
+    }
+    let error = import_osi(&dir, &document, ORIGIN, AT_ONE).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("nests past 128 levels"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
