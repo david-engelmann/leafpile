@@ -929,9 +929,13 @@ pub(crate) fn slug_of(name: &str) -> String {
 // outside the subset are refused with a named error rather than
 // misread, anchors and aliases, tags, non-empty flow mappings,
 // multi-document streams, keep chomping, block scalar indentation
-// indicators and duplicate mapping keys among them. Every node
-// retains the exact source span of its value, which the extension
-// rendering relies on for its verbatim duty.
+// indicators and duplicate mapping keys among them. A plain
+// scalar whose whole text is `null` or the tilde is read as a
+// null, the same node an empty value produces, while a quoted
+// scalar or a block scalar carrying those words remains the
+// text it is. Every node retains the exact source span of its
+// value, which the extension rendering relies on for its
+// verbatim duty.
 // ---------------------------------------------------------------------
 
 /// One source line, its number and indentation precomputed.
@@ -1414,10 +1418,7 @@ impl Parser {
             )),
             _ => {
                 let (value, span) = self.parse_plain_scalar(text, cont_threshold)?;
-                Ok(Node {
-                    span,
-                    kind: NodeKind::Scalar(value),
-                })
+                Ok(plain_scalar(value, span))
             }
         }
     }
@@ -1881,6 +1882,27 @@ fn literal_block(lines: &[String], strip: bool) -> String {
     joined
 }
 
+/// A plain scalar's node, the reader's one classification of a
+/// plain scalar's text. A plain scalar whose whole text is one
+/// of YAML's null tokens, `null` or the tilde, is the null an
+/// empty value carries, produced as the very node an empty
+/// value produces, so every null rule in both importers takes
+/// it as it takes an empty value. Any other plain scalar stands
+/// as its decoded text with its source span. A quoted scalar
+/// never reaches this classification, and a block scalar's
+/// content is text however it reads, so both keep the words
+/// `null` and the tilde as the text they are.
+fn plain_scalar(value: String, span: String) -> Node {
+    if value == "null" || value == "~" {
+        Node::scalar(String::new(), String::new())
+    } else {
+        Node {
+            span,
+            kind: NodeKind::Scalar(value),
+        }
+    }
+}
+
 /// Parse a flow sequence, the one flow collection the subset
 /// carries beyond the empty forms. Items are scalars or nested
 /// flow sequences, and a quoted scalar must close on the same
@@ -2054,10 +2076,7 @@ fn flow_value(text: &str, number: usize, depth: usize) -> Result<Node, String> {
         )),
         _ => {
             let (head, _) = split_comment(text);
-            Ok(Node {
-                span: text.to_owned(),
-                kind: NodeKind::Scalar(head.trim().to_owned()),
-            })
+            Ok(plain_scalar(head.trim().to_owned(), text.to_owned()))
         }
     }
 }

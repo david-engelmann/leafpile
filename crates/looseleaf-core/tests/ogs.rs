@@ -969,6 +969,83 @@ fn nulls_in_nullable_members_read_as_not_standing() {
 }
 
 #[test]
+fn yaml_null_tokens_read_as_nulls() {
+    // A required member carried as a null token refuses by the
+    // name an empty value draws, and writes nothing.
+    for token in ["null", "~"] {
+        let dir = copy(&format!("yaml-null-version-{token}"));
+        let before = bundle_files(&dir);
+        let document = DOC_YAML.replace("version: 1.0.0", &format!("version: {token}"));
+        let error = import_ogs(&dir, &document, "models/movies.yaml", AT_ONE, None)
+            .expect_err("the import refuses");
+        assert!(
+            error.to_string().contains("the model carries no version"),
+            "the {token} version refuses as an empty value does, got: {error}"
+        );
+        assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    }
+    // A member the format does not type as nullable refuses a
+    // null token by name, as it refuses an empty value's null.
+    let dir = copy("yaml-null-description");
+    let before = bundle_files(&dir);
+    let document = DOC_YAML.replace("id: movies", "id: movies\ndescription: null");
+    let error = import_ogs(&dir, &document, "models/movies.yaml", AT_ONE, None)
+        .expect_err("the import refuses");
+    assert!(
+        error
+            .to_string()
+            .contains("the model's description is null"),
+        "got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    // Members the format types as nullable read a null token
+    // as not standing.
+    let dir = copy("yaml-null-nullable");
+    let document = DOC_YAML
+        .replace("label: Person", "label: null")
+        .replace("must_exist: true", "must_exist: ~");
+    let outcomes =
+        import_ogs(&dir, &document, "models/movies.yaml", AT_ONE, None).expect("the import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::Imported);
+    let concept = read(&dir, "curated/movies.md");
+    assert!(
+        !concept.contains("- Label: `Person`"),
+        "the null label stands as no label, got:\n{concept}"
+    );
+    assert!(
+        concept.contains("- Label: `Movie`"),
+        "the standing label still renders, got:\n{concept}"
+    );
+    assert!(
+        !concept.contains("- Must exist:"),
+        "the tilde flag stands as no flag, got:\n{concept}"
+    );
+    assert!(check_bundle(&dir).passed());
+    // A quoted "null" is still the string null.
+    let dir = copy("yaml-null-quoted");
+    let document = DOC_YAML.replace("id: movies", "id: \"null\"");
+    let outcomes =
+        import_ogs(&dir, &document, "models/movies.yaml", AT_ONE, None).expect("the import lands");
+    assert_eq!(outcomes[0].name, "null");
+    assert_eq!(outcomes[0].path, "curated/null.md");
+    assert!(check_bundle(&dir).passed());
+    // The tokens inside a block scalar remain the text they are.
+    let dir = copy("yaml-null-block");
+    let document = DOC_YAML.replace("id: movies", "id: movies\ndescription: |\n  null\n  ~");
+    import_ogs(&dir, &document, "models/movies.yaml", AT_ONE, None).expect("the import lands");
+    let concept = read(&dir, "curated/movies.md");
+    assert!(
+        concept.lines().any(|line| line == "> null"),
+        "the block scalar's null line stands as text, got:\n{concept}"
+    );
+    assert!(
+        concept.lines().any(|line| line == "> ~"),
+        "the block scalar's tilde line stands as text, got:\n{concept}"
+    );
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
 fn a_deeply_nested_yaml_document_is_refused_and_writes_nothing() {
     let dir = copy("deep-yaml");
     let before = bundle_files(&dir);

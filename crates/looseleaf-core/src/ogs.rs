@@ -1178,8 +1178,9 @@ fn parse_integer(text: &str) -> Option<i64> {
 // Scalar kinds and the typed extraction helpers.
 //
 // A scalar's kind, read against the document's syntax. In a YAML
-// tree every scalar is text, except an empty value, which is the
-// YAML form's null. In a JSON tree a scalar is text exactly when
+// tree every scalar is text, except the null the reader produces
+// for an empty value and for a plain `null` or tilde token, which
+// is the YAML form's null. In a JSON tree a scalar is text exactly when
 // its span opens with a quote; the bare token null is the null
 // kind and any other bare token is a non-string scalar carrying
 // its token. A null standing in a member the format types as

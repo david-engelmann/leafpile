@@ -376,6 +376,67 @@ fn a_model_without_a_description_gets_the_derived_fill() {
 }
 
 #[test]
+fn null_tokens_read_as_nulls() {
+    // A required member carried as a null token refuses by the
+    // name an empty value draws, and writes nothing.
+    for token in ["null", "~"] {
+        let dir = copy(&format!("null-name-{token}"));
+        let before = bundle_files(&dir);
+        let document = DOC_MINI.replace("name: mini_model", &format!("name: {token}"));
+        let error =
+            import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
+        assert!(
+            error.to_string().contains("carries no name"),
+            "the {token} name refuses as an empty value does, got: {error}"
+        );
+        assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    }
+    // An optional member carried as a null token reads as
+    // absent, so the derived fill stands as it does for an
+    // empty value.
+    for token in ["null", "~"] {
+        let dir = copy(&format!("null-description-{token}"));
+        let document = DOC_030.replace(
+            "description: Sales reporting model",
+            &format!("description: {token}"),
+        );
+        import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect("the import lands");
+        let concept = read(&dir, "curated/sales-model.md");
+        assert!(
+            concept.contains(
+                "description: Semantic model sales_model, an OSI import under governing version 0.3.0.dev0"
+            ),
+            "the {token} description stands as no description, got:\n{concept}"
+        );
+        assert!(check_bundle(&dir).passed());
+    }
+    // A quoted "null" is still the string null.
+    let dir = copy("null-quoted");
+    let document = DOC_MINI.replace("name: mini_model", "name: \"null\"");
+    let outcomes = import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect("the import lands");
+    assert_eq!(outcomes[0].name, "null");
+    assert_eq!(outcomes[0].path, "curated/null.md");
+    assert!(check_bundle(&dir).passed());
+    // The tokens inside a block scalar remain the text they are.
+    let dir = copy("null-block");
+    let document = DOC_MINI.replace(
+        "name: mini_model",
+        "name: mini_model\ndescription: |\n  null\n  ~",
+    );
+    import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect("the import lands");
+    let concept = read(&dir, "curated/mini-model.md");
+    assert!(
+        concept.lines().any(|line| line == "> null"),
+        "the block scalar's null line stands as text, got:\n{concept}"
+    );
+    assert!(
+        concept.lines().any(|line| line == "> ~"),
+        "the block scalar's tilde line stands as text, got:\n{concept}"
+    );
+    assert!(check_bundle(&dir).passed());
+}
+
+#[test]
 fn refusals_name_their_construct_and_write_nothing() {
     let cases: Vec<(String, &str)> = vec![
         (DOC_MINI.replace("0.3.0.dev0", "9.9.9"), "does not carry"),
