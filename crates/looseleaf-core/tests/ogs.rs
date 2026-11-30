@@ -413,15 +413,15 @@ fn validation_refusals_name_their_rule_and_write_nothing() {
             "does not declare",
         ),
         (
-            json_doc("\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"TEXT\", \"properties\": [\"ghost\"]}}}}}"),
+            json_doc("\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"TEXT\", \"labels\": [\"N\"], \"properties\": [\"ghost\"]}}}}}"),
             "does not declare",
         ),
         (
-            json_doc("\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"TEXT\", \"properties\": [\"a\"], \"options\": {\"type\": \"FULLTEXT\"}}}}}}"),
+            json_doc("\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"TEXT\", \"labels\": [\"N\"], \"properties\": [\"a\"], \"options\": {\"type\": \"FULLTEXT\"}}}}}}"),
             "does not match the index's type",
         ),
         (
-            json_doc("\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"RANGE\", \"properties\": [\"a\"], \"options\": {\"type\": \"RANGE\"}}}}}}"),
+            json_doc("\"nodes\": {\"n\": {\"properties\": {\"a\": {}}, \"extensions\": {\"indexes\": {\"i\": {\"type\": \"RANGE\", \"labels\": [\"N\"], \"properties\": [\"a\"], \"options\": {\"type\": \"RANGE\"}}}}}}"),
             "defines no options",
         ),
         (

@@ -399,7 +399,7 @@ fn plan_reimport(fm: &frontmatter::Frontmatter, text: &str) -> ReimportPlan {
     ReimportPlan {
         dropped_verified: fm.get("verified").is_some(),
         dropped_stale_after: fm.get("stale_after").is_some(),
-        preserved: preserved_blocks(text),
+        preserved: preserved_blocks(text, fm),
     }
 }
 
@@ -421,30 +421,45 @@ const MANAGED_KEYS: [&str; 11] = [
 ];
 
 /// Collect the standing frontmatter blocks whose top-level key the
-/// import does not manage, raw and in standing order.
-fn preserved_blocks(text: &str) -> Vec<String> {
-    let Some((_, span)) = frontmatter_span(text) else {
+/// import does not manage, raw and in standing order. The span the
+/// frontmatter reader returns first is the frontmatter itself,
+/// markers included; the body after it is never scanned.
+fn preserved_blocks(text: &str, frontmatter: &frontmatter::Frontmatter) -> Vec<String> {
+    let wanted: Vec<&str> = frontmatter
+        .entries()
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| !MANAGED_KEYS.contains(key))
+        .collect();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let Some((span, _)) = frontmatter_span(text) else {
         return Vec::new();
     };
-    let mut blocks: Vec<Vec<&str>> = Vec::new();
-    for line in span.lines() {
-        if top_entry_key(line).is_some() || blocks.is_empty() {
-            blocks.push(vec![line]);
-        } else if let Some(last) = blocks.last_mut() {
-            last.push(line);
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    for line in span.lines().skip(1) {
+        if line.trim_end() == "---" {
+            break;
+        }
+        if let Some(key) = top_entry_key(line) {
+            if let Some((done_key, block)) = current.take()
+                && wanted.contains(&done_key.as_str())
+            {
+                blocks.push(block.join("\n"));
+            }
+            current = Some((key, vec![line.to_owned()]));
+        } else if let Some((_, block)) = &mut current {
+            block.push(line.to_owned());
         }
     }
-    let mut preserved = Vec::new();
-    for block in blocks {
-        let Some(first) = block.first() else { continue };
-        let Some(key) = top_entry_key(first) else {
-            continue;
-        };
-        if !MANAGED_KEYS.contains(&key.as_str()) {
-            preserved.push(block.join("\n"));
-        }
+    if let Some((done_key, block)) = current.take()
+        && wanted.contains(&done_key.as_str())
+    {
+        blocks.push(block.join("\n"));
     }
-    preserved
+    blocks
 }
 
 /// Derive a model's concept and stored copy paths from its id:
