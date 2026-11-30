@@ -31,6 +31,27 @@
 //! source span, because a fenced block alone would not stop the
 //! claim scanner, which reads fences as ordinary lines, so the
 //! fence stands blockquoted with the rest of the quotation.
+//!
+//! A second document family stands beside the semantic model. A
+//! flat document whose root carries an `ontology` key and no
+//! `datasets` key is an ontology document, read under the Apache
+//! Ossie ontology shape, whose member shape this import pins at
+//! the 0.3.0.dev0 schema while accepting the 0.2.0.dev0 label the
+//! hub's catalog stands under. Dispatch is on the root member,
+//! never the version string: a document carrying both `ontology`
+//! and `datasets` stands valid under neither root schema and is
+//! refused as its own case, and a mapping document, carrying
+//! `concept_mappings` with `ontology_ref` and
+//! `semantic_model_ref`, is a third family this import does not
+//! carry. An ontology lands as one curated concept under its
+//! root name, through the same occupancy, preservation and
+//! lockfile discipline as a semantic model, and every import
+//! writes the `x-looseleaf-osi-form` marker naming its family,
+//! so a standing import of one family is never silently
+//! re-imported as the other: a same-name import across the
+//! families refuses as a collision, and a standing concept with
+//! no form marker stands as a semantic model, every import
+//! before the marker being one.
 
 use std::path::Path;
 
@@ -101,7 +122,8 @@ pub struct ImportedModel {
 }
 
 /// Import one OSI document into a bundle, one curated concept per
-/// semantic model the document carries.
+/// semantic model the document carries, or the one concept of an
+/// ontology document.
 ///
 /// The document is parsed, validated and occupancy-checked whole
 /// before the first write, and any failure refuses the document
@@ -141,14 +163,28 @@ pub struct ImportedModel {
 /// read. With no lockfile handed in and none standing, the import
 /// behaves exactly as it did before the lockfile was carried.
 ///
+/// An ontology document lands through the same discipline, its
+/// one concept under the ontology's root name, its markers
+/// carrying the version the document declares. Every import
+/// writes the `x-looseleaf-osi-form` marker naming its family,
+/// `semantic-model` or `ontology`; a standing concept with no
+/// form marker stands as a semantic model. An import of one
+/// family over a standing same-name import of the other refuses
+/// as a collision, on every path, because the two families
+/// derive the same paths from the same name and neither
+/// overwrites the other.
+///
 /// # Errors
 ///
 /// Returns an error when the stamp is not a real calendar date with
 /// an optional real time, when the origin names nothing, when the
 /// document does not parse in the carried YAML subset or fails a
-/// carriage check, when two models derive the same path or a path
-/// is reserved or underivable, when what stands at a derived path
-/// is not this model's import, when the lockfile state at a
+/// carriage check, when the document is a mapping document or
+/// carries both families' root members, when an ontology fails a
+/// carriage or reference check, when two models derive the same
+/// path or a path is reserved or underivable, when what stands at
+/// a derived path is not this model's import or is the other
+/// family's import of the same name, when the lockfile state at a
 /// derived path cannot be read, or when a write fails.
 pub fn import_osi(
     root: &Path,
@@ -165,14 +201,15 @@ pub fn import_osi(
     if origin.trim().is_empty() {
         return Err(invalid_input("the origin names nothing".to_owned()));
     }
-    let (shape, models) = parse_osi_document(document).map_err(invalid_input)?;
-    let DerivedPaths { paths, lock_rels } = derive_all_paths(&models)?;
+    let parsed = parse_family(document).map_err(invalid_input)?;
+    let units = units_of(&parsed);
+    let DerivedPaths { paths, lock_rels } = derive_all_paths(&units)?;
     let mut plans = Vec::new();
-    for (index, model) in models.iter().enumerate() {
+    for (index, unit) in units.iter().enumerate() {
         let (concept_rel, stored_rel) = &paths[index];
         plans.push(plan_model(
             root,
-            model,
+            *unit,
             concept_rel,
             stored_rel,
             &lock_rels[index],
@@ -186,7 +223,7 @@ pub fn import_osi(
     let mut writes: Vec<ModelWrite<'_>> = Vec::new();
     let mut outcomes = Vec::new();
     for (index, plan) in plans.iter().enumerate() {
-        let model = &models[index];
+        let unit = units[index];
         let (concept_rel, stored_rel) = &paths[index];
         let (preserved, outcome, action, write_document): (
             &[String],
@@ -219,8 +256,7 @@ pub fn import_osi(
         };
         if !matches!(plan, Plan::Already) {
             writes.push(ModelWrite {
-                model,
-                shape,
+                unit,
                 origin,
                 at,
                 concept_rel,
@@ -237,7 +273,7 @@ pub fn import_osi(
             });
         }
         outcomes.push(ImportedModel {
-            name: model.name.clone(),
+            name: unit.name().to_owned(),
             path: concept_rel.clone(),
             outcome,
         });
@@ -256,6 +292,82 @@ pub fn import_osi(
     Ok(outcomes)
 }
 
+/// One importable unit of a document, a semantic model under its
+/// shape or an ontology under its declared version, the sum the
+/// planning and writing machinery works over so the two families
+/// share the occupancy, preservation and lockfile discipline.
+#[derive(Clone, Copy)]
+enum Unit<'a> {
+    /// A semantic model, with the shape that governs it.
+    Semantic {
+        /// The model.
+        model: &'a Model,
+        /// The document shape the model was extracted under.
+        shape: Shape,
+    },
+    /// An ontology document's one ontology.
+    Ontology {
+        /// The ontology.
+        model: &'a Ontology,
+    },
+}
+
+impl Unit<'_> {
+    /// The unit's name, the identity its paths and markers carry.
+    fn name(&self) -> &str {
+        match self {
+            Unit::Semantic { model, .. } => &model.name,
+            Unit::Ontology { model } => &model.name,
+        }
+    }
+
+    /// The family the unit belongs to, the value the
+    /// `x-looseleaf-osi-form` marker carries for its import.
+    fn form(&self) -> &'static str {
+        match self {
+            Unit::Semantic { .. } => "semantic-model",
+            Unit::Ontology { .. } => "ontology",
+        }
+    }
+
+    /// The body of the unit's concept as it stands in the file,
+    /// the leading blank line after the frontmatter fence
+    /// included.
+    fn rendered_body(&self, stored_rel: &str) -> String {
+        match self {
+            Unit::Semantic { model, shape } => body_in_file(model, *shape, stored_rel),
+            Unit::Ontology { model } => ontology_body_in_file(model, stored_rel),
+        }
+    }
+}
+
+/// The units a parsed document carries, in document order: its
+/// semantic models under their shape, or an ontology document's
+/// one ontology.
+fn units_of(parsed: &ParsedDocument) -> Vec<Unit<'_>> {
+    match parsed {
+        ParsedDocument::Semantic { shape, models } => models
+            .iter()
+            .map(|model| Unit::Semantic {
+                model,
+                shape: *shape,
+            })
+            .collect(),
+        ParsedDocument::Ontology { ontology } => vec![Unit::Ontology { model: ontology }],
+    }
+}
+
+/// The prose label a form value names, for the collision
+/// refusal. A value the import never wrote names itself.
+fn form_label(form: &str) -> &str {
+    match form {
+        "semantic-model" => "semantic model",
+        "ontology" => "ontology",
+        "" => "unmarked import",
+        other => other,
+    }
+}
+
 /// The paths one document's models derive, in the models' order.
 struct DerivedPaths {
     /// Each model's concept path and stored copy path.
@@ -264,13 +376,13 @@ struct DerivedPaths {
     lock_rels: Vec<String>,
 }
 
-/// Derive every model's concept and stored copy paths from the
-/// document's models, refusing a collision between two models,
+/// Derive every unit's concept and stored copy paths from the
+/// document's units, refusing a collision between two units,
 /// with each concept's lockfile path derived beside it.
-fn derive_all_paths(models: &[Model]) -> std::io::Result<DerivedPaths> {
+fn derive_all_paths(units: &[Unit<'_>]) -> std::io::Result<DerivedPaths> {
     let mut paths: Vec<(String, String)> = Vec::new();
-    for model in models {
-        let derived = derived_paths(&model.name).map_err(invalid_input)?;
+    for unit in units {
+        let derived = derived_paths(unit.name()).map_err(invalid_input)?;
         if paths.iter().any(|(concept, _)| *concept == derived.0) {
             return Err(invalid_input(format!(
                 "two models in the document derive the same path {}, and the import writes one concept per path",
@@ -289,10 +401,8 @@ fn derive_all_paths(models: &[Model]) -> std::io::Result<DerivedPaths> {
 /// The fixed facts of one model's write, bundled so the write
 /// helper takes the bundle root and this one record.
 struct ModelWrite<'a> {
-    /// The model being written.
-    model: &'a Model,
-    /// The document's shape.
-    shape: Shape,
+    /// The unit being written.
+    unit: Unit<'a>,
     /// The origin as handed to the command.
     origin: &'a str,
     /// The import's stated time.
@@ -340,8 +450,7 @@ fn write_lockfile(root: &Path, write: &ModelWrite<'_>, bytes: &[u8]) -> std::io:
 /// Write one model's concept, its frontmatter and rendered body.
 fn write_concept(root: &Path, write: &ModelWrite<'_>) -> std::io::Result<()> {
     let frontmatter = render_frontmatter(
-        write.model,
-        write.shape,
+        write.unit,
         write.origin,
         write.at,
         write.stored_rel,
@@ -350,7 +459,7 @@ fn write_concept(root: &Path, write: &ModelWrite<'_>) -> std::io::Result<()> {
     );
     let text = format!(
         "{frontmatter}{}",
-        body_in_file(write.model, write.shape, write.stored_rel)
+        write.unit.rendered_body(write.stored_rel)
     );
     write_via_temp(&root.join(write.concept_rel), &text)
 }
@@ -397,7 +506,7 @@ enum Plan {
 /// and the changed re-import.
 fn plan_model(
     root: &Path,
-    model: &Model,
+    unit: Unit<'_>,
     concept_rel: &str,
     stored_rel: &str,
     lock_rel: &str,
@@ -433,7 +542,7 @@ fn plan_model(
             "{concept_rel} already carries a concept the import did not write, and the import overwrites nothing it does not own"
         )));
     };
-    check_standing_ownership(frontmatter, model, concept_rel, stored_rel)?;
+    check_standing_ownership(frontmatter, unit, concept_rel, stored_rel)?;
     if !stored_path.exists() {
         return Err(invalid_input(format!(
             "the stored copy at {stored_rel} is missing, so the import cannot tell whether {concept_rel} was edited"
@@ -443,7 +552,7 @@ fn plan_model(
         check_lockfile_standing(frontmatter, &lock_path, concept_rel, lock_rel)?;
     let stored_bytes = std::fs::read(&stored_path)?;
     if stored_bytes == document.as_bytes() {
-        check_body_untouched(&parsed.body, model, stored_rel, &stored_bytes)?;
+        check_body_untouched(&parsed.body, unit, stored_rel, &stored_bytes)?;
         let Some(bytes) = lockfile else {
             return Ok(Plan::Already);
         };
@@ -469,7 +578,7 @@ fn plan_model(
         &text,
         frontmatter,
         &parsed.body,
-        model,
+        unit,
         stored_rel,
         &stored_bytes,
         action,
@@ -477,12 +586,14 @@ fn plan_model(
 }
 
 /// Refuse a standing concept the import does not own: one whose
-/// markers do not name this model and this stored copy, and one
-/// carrying a `superseded_by` pointer, whose deprecation no import
+/// markers do not name this model and this stored copy, one whose
+/// form marker names the other family, a standing concept with
+/// no form marker standing as a semantic model, and one carrying
+/// a `superseded_by` pointer, whose deprecation no import
 /// reverses, on every path and before any write.
 fn check_standing_ownership(
     frontmatter: &Frontmatter,
-    model: &Model,
+    unit: Unit<'_>,
     concept_rel: &str,
     stored_rel: &str,
 ) -> std::io::Result<()> {
@@ -493,12 +604,23 @@ fn check_standing_ownership(
     };
     match frontmatter.get_scalar("x-looseleaf-osi-model") {
         None => return Err(not_owned()),
-        Some(other) if other != model.name => {
+        Some(other) if other != unit.name() => {
             return Err(invalid_input(format!(
                 "{concept_rel} already carries the import of the model {other}, and the import overwrites nothing it does not own"
             )));
         }
         Some(_) => {}
+    }
+    let standing_form = frontmatter
+        .get_scalar("x-looseleaf-osi-form")
+        .unwrap_or("semantic-model");
+    if standing_form != unit.form() {
+        return Err(invalid_input(format!(
+            "{concept_rel} already carries the import of an OSI {} named {}, and the document carries an OSI {} of that name, and the import never re-imports across the two families",
+            form_label(standing_form),
+            unit.name(),
+            form_label(unit.form())
+        )));
     }
     if frontmatter.get_scalar("x-looseleaf-osi-version").is_none() {
         return Err(not_owned());
@@ -506,13 +628,13 @@ fn check_standing_ownership(
     if !sources_name(frontmatter, stored_rel) {
         return Err(invalid_input(format!(
             "{concept_rel} is an import of the model {} from a different stored copy than {stored_rel}, and the import overwrites nothing it does not own",
-            model.name
+            unit.name()
         )));
     }
     if frontmatter.get("superseded_by").is_some() {
         return Err(invalid_input(format!(
             "the concept for the model {} carries a superseded_by pointer, and the import reverses no deprecation",
-            model.name
+            unit.name()
         )));
     }
     Ok(())
@@ -586,7 +708,7 @@ fn plan_reimport(
     text: &str,
     frontmatter: &Frontmatter,
     body: &str,
-    model: &Model,
+    unit: Unit<'_>,
     stored_rel: &str,
     stored_bytes: &[u8],
     lockfile: LockfileAction,
@@ -594,10 +716,10 @@ fn plan_reimport(
     if frontmatter.get("superseded_by").is_some() {
         return Err(invalid_input(format!(
             "the concept for the model {} carries a superseded_by pointer, and the import reverses no deprecation",
-            model.name
+            unit.name()
         )));
     }
-    check_body_untouched(body, model, stored_rel, stored_bytes)?;
+    check_body_untouched(body, unit, stored_rel, stored_bytes)?;
     Ok(Plan::Reimport {
         dropped_verified: frontmatter.get("verified").is_some(),
         dropped_stale_after: frontmatter.get("stale_after").is_some(),
@@ -615,7 +737,7 @@ fn plan_reimport(
 /// by an interrupted write is refused loudly instead of certified.
 fn check_body_untouched(
     body: &str,
-    model: &Model,
+    unit: Unit<'_>,
     stored_rel: &str,
     stored_bytes: &[u8],
 ) -> std::io::Result<()> {
@@ -624,24 +746,39 @@ fn check_body_untouched(
             "the stored copy at {stored_rel} is not UTF-8 text, so the import cannot tell whether the concept was edited"
         ))
     })?;
-    let (stored_shape, stored_models) = parse_osi_document(&stored_text).map_err(|error| {
+    let parsed = parse_family(&stored_text).map_err(|error| {
         invalid_input(format!(
             "the stored copy at {stored_rel} no longer parses, {error}"
         ))
     })?;
-    let Some(stored_model) = stored_models
-        .iter()
-        .find(|stored| stored.name == model.name)
-    else {
+    let stored_body = match (&parsed, unit) {
+        (ParsedDocument::Semantic { shape, models }, Unit::Semantic { .. }) => models
+            .iter()
+            .find(|stored| stored.name == unit.name())
+            .map(|stored| {
+                Unit::Semantic {
+                    model: stored,
+                    shape: *shape,
+                }
+                .rendered_body(stored_rel)
+            }),
+        (ParsedDocument::Ontology { ontology }, Unit::Ontology { .. })
+            if ontology.name == unit.name() =>
+        {
+            Some(Unit::Ontology { model: ontology }.rendered_body(stored_rel))
+        }
+        _ => None,
+    };
+    let Some(stored_body) = stored_body else {
         return Err(invalid_input(format!(
             "the stored copy at {stored_rel} carries no model named {}, so the import cannot tell whether the concept was edited",
-            model.name
+            unit.name()
         )));
     };
-    if body_in_file(stored_model, stored_shape, stored_rel) != body {
+    if stored_body != body {
         return Err(invalid_input(format!(
             "the concept for the model {} has been edited since its import, and the import writes only a concept that still stands as it rendered it; reconcile the edits by hand",
-            model.name
+            unit.name()
         )));
     }
     Ok(())
@@ -664,7 +801,7 @@ fn sources_name(frontmatter: &Frontmatter, stored_rel: &str) -> bool {
 /// The frontmatter keys the import itself writes or drops on a
 /// re-import. Every other standing key is an unknown key, and the
 /// profile's rule carries unknown keys over untouched.
-const MANAGED_KEYS: [&str; 12] = [
+const MANAGED_KEYS: [&str; 13] = [
     "type",
     "title",
     "description",
@@ -676,6 +813,7 @@ const MANAGED_KEYS: [&str; 12] = [
     "x-looseleaf-osi-version",
     "x-looseleaf-osi-model",
     "x-looseleaf-osi-source",
+    "x-looseleaf-osi-form",
     "x-looseleaf-osi-lockfile",
 ];
 
@@ -795,9 +933,13 @@ pub(crate) fn slug_of(name: &str) -> String {
 // outside the subset are refused with a named error rather than
 // misread, anchors and aliases, tags, non-empty flow mappings,
 // multi-document streams, keep chomping, block scalar indentation
-// indicators and duplicate mapping keys among them. Every node
-// retains the exact source span of its value, which the extension
-// rendering relies on for its verbatim duty.
+// indicators and duplicate mapping keys among them. A plain
+// scalar whose whole text is `null` or the tilde is read as a
+// null, the same node an empty value produces, while a quoted
+// scalar or a block scalar carrying those words remains the
+// text it is. Every node retains the exact source span of its
+// value, which the extension rendering relies on for its
+// verbatim duty.
 // ---------------------------------------------------------------------
 
 /// One source line, its number and indentation precomputed.
@@ -1055,7 +1197,7 @@ impl Parser {
         } else {
             self.pos = index + 1;
             let (text, span) = self.parse_plain_scalar(&content, indent)?;
-            Ok(Node::scalar(text, span))
+            Ok(plain_scalar(text, span))
         }
     }
 
@@ -1280,10 +1422,7 @@ impl Parser {
             )),
             _ => {
                 let (value, span) = self.parse_plain_scalar(text, cont_threshold)?;
-                Ok(Node {
-                    span,
-                    kind: NodeKind::Scalar(value),
-                })
+                Ok(plain_scalar(value, span))
             }
         }
     }
@@ -1747,6 +1886,27 @@ fn literal_block(lines: &[String], strip: bool) -> String {
     joined
 }
 
+/// A plain scalar's node, the reader's one classification of a
+/// plain scalar's text. A plain scalar whose whole text is one
+/// of YAML's null tokens, `null` or the tilde, is the null an
+/// empty value carries, produced as the very node an empty
+/// value produces, so every null rule in both importers takes
+/// it as it takes an empty value. Any other plain scalar stands
+/// as its decoded text with its source span. A quoted scalar
+/// never reaches this classification, and a block scalar's
+/// content is text however it reads, so both keep the words
+/// `null` and the tilde as the text they are.
+fn plain_scalar(value: String, span: String) -> Node {
+    if value == "null" || value == "~" {
+        Node::scalar(String::new(), String::new())
+    } else {
+        Node {
+            span,
+            kind: NodeKind::Scalar(value),
+        }
+    }
+}
+
 /// Parse a flow sequence, the one flow collection the subset
 /// carries beyond the empty forms. Items are scalars or nested
 /// flow sequences, and a quoted scalar must close on the same
@@ -1920,10 +2080,7 @@ fn flow_value(text: &str, number: usize, depth: usize) -> Result<Node, String> {
         )),
         _ => {
             let (head, _) = split_comment(text);
-            Ok(Node {
-                span: text.to_owned(),
-                kind: NodeKind::Scalar(head.trim().to_owned()),
-            })
+            Ok(plain_scalar(head.trim().to_owned(), text.to_owned()))
         }
     }
 }
@@ -2124,6 +2281,126 @@ enum AiValue {
     Raw(String),
 }
 
+/// An ontology document's ontology, extracted and validated.
+/// The ontology family's unit: one document carries exactly one
+/// ontology, under its root name.
+#[derive(Debug, Clone, PartialEq)]
+struct Ontology {
+    /// The version the document declares, one of the two labels
+    /// the ontology path accepts.
+    version: String,
+    /// The ontology's name, its identity.
+    name: String,
+    /// The ontology's description, when the document gives one.
+    description: Option<String>,
+    /// The ontology's AI context, when the document gives one.
+    ai_context: Option<AiContext>,
+    /// The ontology's requires expressions, carried verbatim.
+    requires: Vec<String>,
+    /// The namespace prefixes, prefix and IRI, in document order.
+    prefixes: Vec<(String, String)>,
+    /// The ontology's concepts, in document order.
+    concepts: Vec<OntologyConcept>,
+    /// The number of embedded ontology mappings the document
+    /// carries. Their content is never extracted; the stored
+    /// copy preserves it and the rendering counts it.
+    mappings_count: usize,
+    /// The exact source span of the ontology's annotations, when
+    /// the document gives any. Annotations are an open object
+    /// the specification does not interpret, so the span is what
+    /// renders, as extension data renders.
+    annotations: Option<String>,
+}
+
+/// The kind of an ontology concept, the schema's closed type
+/// enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConceptKind {
+    /// A real-world concept that must be referenced using other
+    /// information.
+    EntityType,
+    /// A datatype with additional semantics.
+    ValueType,
+}
+
+impl ConceptKind {
+    /// The schema's token for the kind.
+    fn as_str(self) -> &'static str {
+        match self {
+            ConceptKind::EntityType => "EntityType",
+            ConceptKind::ValueType => "ValueType",
+        }
+    }
+}
+
+/// One concept of an ontology.
+#[derive(Debug, Clone, PartialEq)]
+struct OntologyConcept {
+    /// The concept's name.
+    name: String,
+    /// The concept's kind.
+    kind: ConceptKind,
+    /// The concept's description, when given.
+    description: Option<String>,
+    /// The names the concept extends, in document order.
+    extends: Vec<String>,
+    /// The concept's `derived_by` expressions, carried verbatim.
+    derived_by: Vec<String>,
+    /// The names of the concept's own relationships named as its
+    /// preferred identifiers.
+    identify_by: Vec<String>,
+    /// The concept's requires expressions, carried verbatim.
+    requires: Vec<String>,
+    /// The concept's relationships, in document order.
+    relationships: Vec<OntologyRelationship>,
+    /// The concept's global identifier, a full IRI or a `QName`,
+    /// when given.
+    iri: Option<String>,
+    /// The exact source span of the concept's annotations, when
+    /// given.
+    annotations: Option<String>,
+}
+
+/// One relationship of an ontology concept.
+#[derive(Debug, Clone, PartialEq)]
+struct OntologyRelationship {
+    /// The relationship's name.
+    name: String,
+    /// The relationship's description, when given.
+    description: Option<String>,
+    /// The relationship's additional roles, in document order.
+    /// The first role of a relationship is always its containing
+    /// concept, which the document never lists.
+    roles: Vec<OntologyRole>,
+    /// The relationship's multiplicity token, when given.
+    multiplicity: Option<String>,
+    /// The relationship's `derived_by` expressions, verbatim.
+    derived_by: Vec<String>,
+    /// The relationship's requires expressions, verbatim.
+    requires: Vec<String>,
+    /// The natural language expressions that verbalize the
+    /// relationship.
+    verbalizes: Vec<String>,
+    /// The relationship's global identifier, when given.
+    iri: Option<String>,
+    /// The exact source span of the relationship's annotations,
+    /// when given.
+    annotations: Option<String>,
+}
+
+/// One additional role in an ontology relationship.
+#[derive(Debug, Clone, PartialEq)]
+struct OntologyRole {
+    /// The name of the concept playing the role.
+    concept: String,
+    /// The role's own name, given when one concept plays two
+    /// roles in the same relationship.
+    name: Option<String>,
+    /// The exact source span of the role's annotations, when
+    /// given.
+    annotations: Option<String>,
+}
+
 /// Refuse a name carrying a separator character, because names
 /// render inside authored lines and print in command output. The
 /// set is the crate's shared `SEPARATOR_CHARS`, the same set the
@@ -2194,13 +2471,78 @@ fn optional_text_list(
     }
 }
 
-/// Parse a document into its shape and its models, dispatching by
-/// shape first and validating carriage as extraction proceeds.
-fn parse_osi_document(document: &str) -> Result<(Shape, Vec<Model>), String> {
+/// A parsed document, the family dispatch's result: a semantic
+/// model document's models under their shape, or an ontology
+/// document's ontology.
+enum ParsedDocument {
+    /// A semantic model document, wrapped or flat.
+    Semantic {
+        /// The governing shape.
+        shape: Shape,
+        /// The document's models, in document order.
+        models: Vec<Model>,
+    },
+    /// An ontology document.
+    Ontology {
+        /// The document's ontology.
+        ontology: Ontology,
+    },
+}
+
+/// Parse a document into its family and its units, dispatching
+/// on the root member first and validating carriage as
+/// extraction proceeds. The dispatch never reads the version
+/// string: a root `semantic_model` key takes the wrapped
+/// released path, a root `ontology` key with no `datasets`
+/// beside it takes the ontology path, and the flat semantic
+/// path stands behind them. A document carrying both `ontology`
+/// and `datasets` stands valid under neither Apache root schema
+/// and refuses as its own case, and a mapping document refuses
+/// as its own case rather than as a malformed ontology.
+fn parse_family(document: &str) -> Result<ParsedDocument, String> {
     let root = parse_yaml(document)?;
     if root.as_map().is_none() {
         return Err("the document's root is not a mapping".to_owned());
     }
+    if root.get("semantic_model").is_some() && root.get("ontology").is_some() {
+        return Err(
+            "the document carries both a semantic_model member and an ontology member, and no OSI document shape carries both"
+                .to_owned(),
+        );
+    }
+    if root.get("semantic_model").is_some() {
+        let (shape, models) = parse_semantic_models(&root)?;
+        return Ok(ParsedDocument::Semantic { shape, models });
+    }
+    if root.get("concept_mappings").is_some()
+        && root.get("ontology_ref").is_some()
+        && root.get("semantic_model_ref").is_some()
+    {
+        return Err(
+            "the document carries concept_mappings with ontology_ref and semantic_model_ref, and it is a mapping document, which this import does not carry"
+                .to_owned(),
+        );
+    }
+    let has_ontology = root.get("ontology").is_some();
+    let has_datasets = root.get("datasets").is_some();
+    if has_ontology && has_datasets {
+        return Err(
+            "the document carries both an ontology member and a datasets member, and no OSI document shape carries both"
+                .to_owned(),
+        );
+    }
+    if has_ontology {
+        let ontology = extract_ontology(&root)?;
+        return Ok(ParsedDocument::Ontology { ontology });
+    }
+    let (shape, models) = parse_semantic_models(&root)?;
+    Ok(ParsedDocument::Semantic { shape, models })
+}
+
+/// Parse the semantic model family from a parsed root, the
+/// wrapped released shape when a `semantic_model` key stands
+/// and the flat shapes behind their version dispatch.
+fn parse_semantic_models(root: &Node) -> Result<(Shape, Vec<Model>), String> {
     if let Some(models_node) = root.get("semantic_model") {
         let shape = Shape::Released;
         let Some(items) = models_node.as_list() else {
@@ -2249,7 +2591,7 @@ fn parse_osi_document(document: &str) -> Result<(Shape, Vec<Model>), String> {
             ));
         }
     };
-    let model = extract_model(&root, shape)?;
+    let model = extract_model(root, shape)?;
     Ok((shape, vec![model]))
 }
 
@@ -2515,12 +2857,20 @@ fn extract_ai_context(
     let Some(node) = child(entries, "ai_context") else {
         return Ok(None);
     };
+    if matches!(&node.kind, NodeKind::Scalar(text) if text.is_empty()) && node.span.is_empty() {
+        return Ok(None);
+    }
     match &node.kind {
         NodeKind::Scalar(text) => Ok(Some(AiContext::Text(text.clone()))),
         NodeKind::Map(entries) => {
             let mut out = Vec::new();
             for (key, value) in entries {
                 check_name(key, "ai_context key")?;
+                if matches!(&value.kind, NodeKind::Scalar(text) if text.is_empty())
+                    && value.span.is_empty()
+                {
+                    continue;
+                }
                 let value = match &value.kind {
                     NodeKind::Scalar(text) => AiValue::Text(text.clone()),
                     NodeKind::List(items) => extract_ai_items(items, value),
@@ -2772,6 +3122,569 @@ fn validate_dataset(dataset: &Dataset, shape: Shape) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------
+// Ontology extraction and validation.
+//
+// The ontology family's carriage, under the same discipline as
+// the semantic family's: closed member sets at every level the
+// schema defines, required members and closed enums at
+// extraction, and the reference rules as a validation pass over
+// the extracted ontology. Expression text is carried verbatim
+// and never parsed or evaluated, and annotations, an open object
+// the specification does not interpret, are carried as their
+// exact source span and never extracted.
+// ---------------------------------------------------------------------
+
+/// The root members the ontology shape carries, its schema's
+/// closed set.
+const ONTOLOGY_ROOT_KEYS: [&str; 9] = [
+    "version",
+    "name",
+    "description",
+    "ai_context",
+    "requires",
+    "prefixes",
+    "ontology",
+    "ontology_mappings",
+    "annotations",
+];
+
+/// The members an ontology concept carries, the schema's closed
+/// set.
+const ONTOLOGY_CONCEPT_KEYS: [&str; 10] = [
+    "concept",
+    "type",
+    "description",
+    "extends",
+    "derived_by",
+    "identify_by",
+    "requires",
+    "relationships",
+    "iri",
+    "annotations",
+];
+
+/// The members an ontology relationship carries, the schema's
+/// closed set.
+const ONTOLOGY_RELATIONSHIP_KEYS: [&str; 9] = [
+    "name",
+    "description",
+    "roles",
+    "multiplicity",
+    "derived_by",
+    "requires",
+    "verbalizes",
+    "iri",
+    "annotations",
+];
+
+/// The members an ontology role carries, the schema's closed
+/// set.
+const ONTOLOGY_ROLE_KEYS: [&str; 3] = ["concept", "name", "annotations"];
+
+/// Refuse a member outside a closed set, the ontology schema
+/// standing closed at every level it defines.
+fn check_closed(entries: &[(String, Node)], allowed: &[&str], what: &str) -> Result<(), String> {
+    for (key, _) in entries {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!(
+                "{what} carries the member {key}, which the ontology shape does not carry"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a list carrying an entry twice, the schema's
+/// unique-entry rule for its lists.
+fn check_unique(list: &[String], key: &str, owner: &str) -> Result<(), String> {
+    for (index, entry) in list.iter().enumerate() {
+        if list[..index].contains(entry) {
+            return Err(format!("{owner} carries the {key} entry {entry} twice"));
+        }
+    }
+    Ok(())
+}
+
+/// An optional list of expressions under a key, carried
+/// verbatim, each entry non-empty and listed once, as the
+/// schema fixes for its expression lists.
+fn expression_list(
+    entries: &[(String, Node)],
+    key: &str,
+    owner: &str,
+) -> Result<Vec<String>, String> {
+    let list = optional_text_list(entries, key, owner)?;
+    for entry in &list {
+        if entry.is_empty() {
+            return Err(format!("{owner} carries an empty {key} entry"));
+        }
+    }
+    check_unique(&list, key, owner)?;
+    Ok(list)
+}
+
+/// An optional list of names under a key, each entry non-empty,
+/// separator-checked and listed once, as the schema fixes for
+/// its name lists.
+fn name_list(entries: &[(String, Node)], key: &str, owner: &str) -> Result<Vec<String>, String> {
+    let list = expression_list(entries, key, owner)?;
+    for entry in &list {
+        check_name(entry, &format!("{key} entry"))?;
+    }
+    Ok(list)
+}
+
+/// The annotations of one mapping, carried as the exact source
+/// span of their value, when the key stands. Annotations are an
+/// open object the ontology specification does not interpret,
+/// so nothing in them is extracted; the span is what renders,
+/// under the same preservation treatment extension data gets.
+fn extract_annotations(entries: &[(String, Node)], owner: &str) -> Result<Option<String>, String> {
+    let Some(node) = child(entries, "annotations") else {
+        return Ok(None);
+    };
+    if node.as_map().is_none() {
+        return Err(format!(
+            "{owner} carries annotations that are not a mapping"
+        ));
+    }
+    Ok(Some(node.span.clone()))
+}
+
+/// An optional global identifier under the `iri` key, refused
+/// when it stands empty, the schema fixing a minimum length of
+/// one for it, and separator-checked as a name is, because it
+/// renders inside an authored line.
+fn optional_iri(entries: &[(String, Node)], owner: &str) -> Result<Option<String>, String> {
+    let Some(iri) = optional_text(entries, "iri", owner)? else {
+        return Ok(None);
+    };
+    if iri.is_empty() {
+        return Err(format!("{owner} carries an empty iri"));
+    }
+    check_name(&iri, "iri")?;
+    Ok(Some(iri))
+}
+
+/// Extract and validate one ontology from a document's root.
+/// The ontology path accepts the two version labels that stand
+/// over the pinned member shape, the current 0.3.0.dev0 and the
+/// 0.2.0.dev0 the hub's catalog declares, and refuses any other
+/// declared version by name.
+fn extract_ontology(root: &Node) -> Result<Ontology, String> {
+    let entries = entries_of(root, "an ontology")?;
+    check_closed(entries, &ONTOLOGY_ROOT_KEYS, "the ontology")?;
+    let version = required_text(entries, "version", "the ontology")?;
+    if version != "0.3.0.dev0" && version != "0.2.0.dev0" {
+        return Err(format!(
+            "the ontology declares OSI version {version}, which this import does not carry"
+        ));
+    }
+    let name = required_text(entries, "name", "the ontology")?;
+    check_name(&name, "ontology name")?;
+    let owner = format!("ontology {name}");
+    let description =
+        optional_text(entries, "description", "the ontology")?.filter(|text| !text.is_empty());
+    let ai_context = extract_ai_context(entries, "the ontology")?;
+    let requires = expression_list(entries, "requires", &owner)?;
+    let prefixes = extract_prefixes(entries, &owner)?;
+    let Some(concepts_node) = child(entries, "ontology") else {
+        return Err(format!("the ontology {name} carries no ontology list"));
+    };
+    let Some(concept_nodes) = concepts_node.as_list() else {
+        return Err(format!(
+            "the ontology list of the ontology {name} is not a list"
+        ));
+    };
+    if concept_nodes.is_empty() {
+        return Err(format!(
+            "the ontology {name} carries an empty ontology list"
+        ));
+    }
+    let mut concepts = Vec::new();
+    for concept_node in concept_nodes {
+        concepts.push(extract_ontology_concept(concept_node)?);
+    }
+    let mut mappings_count = 0;
+    if let Some(node) = child(entries, "ontology_mappings") {
+        let Some(items) = node.as_list() else {
+            return Err(format!(
+                "the ontology_mappings of the ontology {name} are not a list"
+            ));
+        };
+        mappings_count = items.len();
+    }
+    let annotations = extract_annotations(entries, &owner)?;
+    let ontology = Ontology {
+        version,
+        name,
+        description,
+        ai_context,
+        requires,
+        prefixes,
+        concepts,
+        mappings_count,
+        annotations,
+    };
+    validate_ontology(&ontology)?;
+    Ok(ontology)
+}
+
+/// Extract an ontology's namespace prefixes, prefix and IRI
+/// pairs in document order. Each prefix is a name and passes
+/// the separator check; each IRI must stand non-empty, as the
+/// schema fixes.
+fn extract_prefixes(
+    entries: &[(String, Node)],
+    owner: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let Some(node) = child(entries, "prefixes") else {
+        return Ok(Vec::new());
+    };
+    let Some(mapping) = node.as_map() else {
+        return Err(format!("the prefixes of {owner} are not a mapping"));
+    };
+    let mut out = Vec::new();
+    for (prefix, value) in mapping {
+        check_name(prefix, "prefix")?;
+        let Some(iri) = value.as_scalar() else {
+            return Err(format!(
+                "the prefixes of {owner} carry a {prefix} that is not a string"
+            ));
+        };
+        if iri.is_empty() {
+            return Err(format!("the prefix {prefix} of {owner} carries no IRI"));
+        }
+        check_name(iri, "prefix IRI")?;
+        out.push((prefix.clone(), iri.to_owned()));
+    }
+    Ok(out)
+}
+
+/// Extract one concept of an ontology.
+fn extract_ontology_concept(node: &Node) -> Result<OntologyConcept, String> {
+    let entries = entries_of(node, "a concept")?;
+    check_closed(entries, &ONTOLOGY_CONCEPT_KEYS, "a concept")?;
+    let name = required_text(entries, "concept", "a concept")?;
+    check_name(&name, "concept name")?;
+    let owner = format!("concept {name}");
+    let type_text = required_text(entries, "type", &owner)?;
+    let kind = match type_text.as_str() {
+        "EntityType" => ConceptKind::EntityType,
+        "ValueType" => ConceptKind::ValueType,
+        other => {
+            return Err(format!(
+                "{owner} carries the type {other}, which the ontology shape does not carry"
+            ));
+        }
+    };
+    let description = optional_text(entries, "description", &owner)?;
+    let extends = name_list(entries, "extends", &owner)?;
+    let derived_by = expression_list(entries, "derived_by", &owner)?;
+    let identify_by = name_list(entries, "identify_by", &owner)?;
+    let requires = expression_list(entries, "requires", &owner)?;
+    let mut relationships = Vec::new();
+    if let Some(node) = child(entries, "relationships") {
+        let Some(items) = node.as_list() else {
+            return Err(format!("the relationships of {owner} are not a list"));
+        };
+        for item in items {
+            relationships.push(extract_ontology_relationship(item)?);
+        }
+    }
+    let iri = optional_iri(entries, &owner)?;
+    let annotations = extract_annotations(entries, &owner)?;
+    Ok(OntologyConcept {
+        name,
+        kind,
+        description,
+        extends,
+        derived_by,
+        identify_by,
+        requires,
+        relationships,
+        iri,
+        annotations,
+    })
+}
+
+/// Extract one relationship of an ontology concept.
+fn extract_ontology_relationship(node: &Node) -> Result<OntologyRelationship, String> {
+    let entries = entries_of(node, "a relationship")?;
+    check_closed(entries, &ONTOLOGY_RELATIONSHIP_KEYS, "a relationship")?;
+    let name = required_text(entries, "name", "a relationship")?;
+    check_name(&name, "relationship name")?;
+    let owner = format!("relationship {name}");
+    let description = optional_text(entries, "description", &owner)?;
+    let mut roles = Vec::new();
+    if let Some(node) = child(entries, "roles") {
+        let Some(items) = node.as_list() else {
+            return Err(format!("the roles of {owner} are not a list"));
+        };
+        for item in items {
+            roles.push(extract_ontology_role(item)?);
+        }
+    }
+    let multiplicity = optional_text(entries, "multiplicity", &owner)?;
+    if let Some(token) = &multiplicity
+        && token != "ManyToOne"
+        && token != "OneToOne"
+    {
+        return Err(format!(
+            "{owner} carries the multiplicity {token}, which the ontology shape does not carry"
+        ));
+    }
+    let derived_by = expression_list(entries, "derived_by", &owner)?;
+    let requires = expression_list(entries, "requires", &owner)?;
+    let Some(verbalizes_node) = child(entries, "verbalizes") else {
+        return Err(format!("{owner} carries no verbalizes"));
+    };
+    let verbalizes = text_list(verbalizes_node, &format!("the verbalizes of {owner}"))?;
+    if verbalizes.is_empty() {
+        return Err(format!("{owner} carries no verbalizes"));
+    }
+    for entry in &verbalizes {
+        if entry.is_empty() {
+            return Err(format!("{owner} carries an empty verbalizes entry"));
+        }
+    }
+    check_unique(&verbalizes, "verbalizes", &owner)?;
+    let iri = optional_iri(entries, &owner)?;
+    let annotations = extract_annotations(entries, &owner)?;
+    Ok(OntologyRelationship {
+        name,
+        description,
+        roles,
+        multiplicity,
+        derived_by,
+        requires,
+        verbalizes,
+        iri,
+        annotations,
+    })
+}
+
+/// Extract one additional role of an ontology relationship.
+fn extract_ontology_role(node: &Node) -> Result<OntologyRole, String> {
+    let entries = entries_of(node, "a role")?;
+    check_closed(entries, &ONTOLOGY_ROLE_KEYS, "a role")?;
+    let concept = required_text(entries, "concept", "a role")?;
+    check_name(&concept, "role concept")?;
+    let name = optional_text(entries, "name", "a role")?;
+    if let Some(role_name) = &name {
+        if role_name.is_empty() {
+            return Err("a role carries an empty name".to_owned());
+        }
+        check_name(role_name, "role name")?;
+    }
+    let annotations = extract_annotations(entries, "a role")?;
+    Ok(OntologyRole {
+        concept,
+        name,
+        annotations,
+    })
+}
+
+/// The built-in value types, the seven built-ins a value type's
+/// extends chain must reach. `Any`, the eighth built-in, is the
+/// most general entity type and stands outside them.
+const BUILTIN_VALUE_TYPES: [&str; 7] = [
+    "Boolean", "Date", "DateTime", "Decimal", "Float", "Integer", "String",
+];
+
+/// The kind a name resolves to in an ontology, a declared
+/// concept's kind or a built-in's.
+enum ResolvedKind {
+    /// An entity type, declared or the built-in `Any`.
+    Entity,
+    /// A value type, declared or a built-in value type.
+    Value,
+}
+
+/// Resolve a name to its kind: a declared concept's own kind,
+/// the built-in `Any` as an entity type, a built-in value type
+/// as a value type, and nothing for a name the ontology does
+/// not carry.
+fn resolve_kind(ontology: &Ontology, name: &str) -> Option<ResolvedKind> {
+    if let Some(concept) = ontology
+        .concepts
+        .iter()
+        .find(|concept| concept.name == name)
+    {
+        return Some(match concept.kind {
+            ConceptKind::EntityType => ResolvedKind::Entity,
+            ConceptKind::ValueType => ResolvedKind::Value,
+        });
+    }
+    if name == "Any" {
+        return Some(ResolvedKind::Entity);
+    }
+    if BUILTIN_VALUE_TYPES.contains(&name) {
+        return Some(ResolvedKind::Value);
+    }
+    None
+}
+
+/// The cross-checks ontology extraction cannot make locally:
+/// concept and relationship name uniqueness, reference
+/// resolution against the declared concepts and the built-ins,
+/// the extends kind discipline, the `identify_by` membership,
+/// the `QName` prefix declaration and the `OneToOne` binary rule.
+fn validate_ontology(ontology: &Ontology) -> Result<(), String> {
+    for (index, concept) in ontology.concepts.iter().enumerate() {
+        if ontology.concepts[..index]
+            .iter()
+            .any(|standing| standing.name == concept.name)
+        {
+            return Err(format!(
+                "the ontology {} carries two concepts named {}",
+                ontology.name, concept.name
+            ));
+        }
+        validate_ontology_concept(ontology, concept)?;
+    }
+    Ok(())
+}
+
+/// One concept's cross-checks, its relationships' name
+/// uniqueness, its extends discipline and its references.
+fn validate_ontology_concept(ontology: &Ontology, concept: &OntologyConcept) -> Result<(), String> {
+    for (index, relationship) in concept.relationships.iter().enumerate() {
+        if concept.relationships[..index]
+            .iter()
+            .any(|standing| standing.name == relationship.name)
+        {
+            return Err(format!(
+                "the concept {} carries two relationships named {}",
+                concept.name, relationship.name
+            ));
+        }
+    }
+    for target in &concept.extends {
+        let Some(kind) = resolve_kind(ontology, target) else {
+            return Err(format!(
+                "the concept {} extends {target}, which the ontology {} does not carry",
+                concept.name, ontology.name
+            ));
+        };
+        match (concept.kind, kind) {
+            (ConceptKind::EntityType, ResolvedKind::Value) => {
+                return Err(format!(
+                    "the concept {} is an entity type and extends {target}, which is a value type",
+                    concept.name
+                ));
+            }
+            (ConceptKind::ValueType, ResolvedKind::Entity) => {
+                return Err(format!(
+                    "the concept {} is a value type and extends {target}, which is an entity type",
+                    concept.name
+                ));
+            }
+            _ => {}
+        }
+    }
+    if concept.kind == ConceptKind::ValueType && !value_type_grounded(ontology, concept) {
+        return Err(format!(
+            "the concept {} is a value type that extends no built-in value type",
+            concept.name
+        ));
+    }
+    for name in &concept.identify_by {
+        if !concept
+            .relationships
+            .iter()
+            .any(|relationship| relationship.name == *name)
+        {
+            return Err(format!(
+                "the concept {} names the relationship {name} in its identify_by, which the concept does not carry",
+                concept.name
+            ));
+        }
+    }
+    if let Some(iri) = &concept.iri {
+        check_iri_prefix(iri, ontology, &format!("the concept {}", concept.name))?;
+    }
+    for relationship in &concept.relationships {
+        for role in &relationship.roles {
+            if resolve_kind(ontology, &role.concept).is_none() {
+                return Err(format!(
+                    "the relationship {} of the concept {} names the concept {} in a role, which the ontology {} does not carry",
+                    relationship.name, concept.name, role.concept, ontology.name
+                ));
+            }
+        }
+        if relationship.multiplicity.as_deref() == Some("OneToOne") && relationship.roles.len() != 1
+        {
+            return Err(format!(
+                "the relationship {} of the concept {} carries multiplicity OneToOne over {} additional roles, and OneToOne stands only on a binary relationship",
+                relationship.name,
+                concept.name,
+                relationship.roles.len()
+            ));
+        }
+        if let Some(iri) = &relationship.iri {
+            check_iri_prefix(
+                iri,
+                ontology,
+                &format!("the relationship {}", relationship.name),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a value type's extends chain reaches a built-in
+/// value type, directly or through other declared concepts.
+/// The walk follows declared concepts only; a chain that cycles
+/// without reaching a built-in is ungrounded.
+fn value_type_grounded(ontology: &Ontology, concept: &OntologyConcept) -> bool {
+    let mut visited: Vec<&str> = vec![concept.name.as_str()];
+    let mut frontier: Vec<&OntologyConcept> = vec![concept];
+    while let Some(current) = frontier.pop() {
+        for target in &current.extends {
+            if BUILTIN_VALUE_TYPES.contains(&target.as_str()) {
+                return true;
+            }
+            if !visited.contains(&target.as_str())
+                && let Some(next) = ontology
+                    .concepts
+                    .iter()
+                    .find(|declared| declared.name == *target)
+            {
+                visited.push(next.name.as_str());
+                frontier.push(next);
+            }
+        }
+    }
+    false
+}
+
+/// Refuse an iri whose `QName` prefix the ontology does not
+/// declare in its prefixes. A full IRI, one carrying a scheme
+/// separator, is its own authority and needs no prefix; a bare
+/// local name names nothing outside the ontology and needs none
+/// either.
+fn check_iri_prefix(iri: &str, ontology: &Ontology, what: &str) -> Result<(), String> {
+    if iri.contains("://") {
+        return Ok(());
+    }
+    let Some((prefix, _)) = iri.split_once(':') else {
+        return Ok(());
+    };
+    if ontology
+        .prefixes
+        .iter()
+        .any(|(declared, _)| declared == prefix)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{what} carries the iri {iri}, whose prefix {prefix} the ontology {} does not declare",
+        ontology.name
+    ))
+}
+
+// ---------------------------------------------------------------------
 // Rendering.
 //
 // The rendering is deterministic and in document order. Every
@@ -2784,10 +3697,12 @@ fn validate_dataset(dataset: &Dataset, shape: Shape) -> Result<(), String> {
 
 /// The concept's frontmatter, the import's own entries in the
 /// profile's shapes, with any preserved unknown-key blocks
-/// standing after them in their standing order.
+/// standing after them in their standing order. The version
+/// marker carries the semantic shape's governing version or the
+/// ontology's declared version, and the form marker names the
+/// unit's family.
 fn render_frontmatter(
-    model: &Model,
-    shape: Shape,
+    unit: Unit<'_>,
     origin: &str,
     at: &str,
     stored_rel: &str,
@@ -2795,16 +3710,32 @@ fn render_frontmatter(
     preserved: &[String],
 ) -> String {
     use std::fmt::Write as _;
-    let description = model.description.clone().unwrap_or_else(|| {
-        format!(
-            "Semantic model {}, an OSI import under governing version {}",
-            model.name,
-            shape.version()
-        )
-    });
+    let (name, description, version): (&str, String, &str) = match unit {
+        Unit::Semantic { model, shape } => (
+            model.name.as_str(),
+            model.description.clone().unwrap_or_else(|| {
+                format!(
+                    "Semantic model {}, an OSI import under governing version {}",
+                    model.name,
+                    shape.version()
+                )
+            }),
+            shape.version(),
+        ),
+        Unit::Ontology { model } => (
+            model.name.as_str(),
+            model.description.clone().unwrap_or_else(|| {
+                format!(
+                    "Ontology {}, an OSI import under declared version {}",
+                    model.name, model.version
+                )
+            }),
+            model.version.as_str(),
+        ),
+    };
     let mut out = format!(
         "---\ntype: Curated Memory\ntitle: {}\ndescription: {}\ngenerated: {{ by: \"process:{PROFILE_NAME}\", at: \"{}\" }}\nsources:\n  - id: osi-document\n    resource: {}\n    title: OSI document imported into this concept\n",
-        render_scalar(&model.name),
+        render_scalar(name),
         render_scalar(&description),
         escape_quoted(at),
         render_scalar(stored_rel),
@@ -2819,10 +3750,11 @@ fn render_frontmatter(
     let _ = writeln!(
         out,
         "x-looseleaf-osi-version: {}\nx-looseleaf-osi-model: {}\nx-looseleaf-osi-source: {}",
-        render_scalar(shape.version()),
-        render_scalar(&model.name),
+        render_scalar(version),
+        render_scalar(name),
         render_scalar(origin),
     );
+    let _ = writeln!(out, "x-looseleaf-osi-form: {}", render_scalar(unit.form()));
     if let Some(lock_rel) = lock_rel {
         let _ = writeln!(out, "x-looseleaf-osi-lockfile: {}", render_scalar(lock_rel));
     }
@@ -3074,6 +4006,182 @@ fn render_ai_context(lines: &mut Vec<String>, context: &AiContext) {
                     }
                 }
             }
+        }
+    }
+}
+
+/// The body of an ontology's concept as it stands in the
+/// written file, the blank line after the frontmatter fence
+/// included, so the re-import's edit check compares the same
+/// bytes the writer wrote.
+/// Push one labelled code line per expression, the ontology
+/// renderers' shared treatment of the `requires` and
+/// `derived_by` lists at every level.
+fn push_code_list(lines: &mut Vec<String>, label: &str, expressions: &[String]) {
+    for expression in expressions {
+        push_code(lines, label, expression);
+    }
+}
+
+fn ontology_body_in_file(ontology: &Ontology, stored_rel: &str) -> String {
+    format!("\n{}", render_ontology_body(ontology, stored_rel))
+}
+
+/// Render one ontology's body, faithfully and in document
+/// order. The built-in concepts are never rendered; they are
+/// declared by the specification, not by the document.
+fn render_ontology_body(ontology: &Ontology, stored_rel: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("# Imported ontology".to_owned());
+    lines.push(String::new());
+    lines.push(format!("- Model: `{}`", ontology.name));
+    lines.push(format!("- Declared OSI version: {}", ontology.version));
+    lines.push(format!("- Stored document: `{stored_rel}`"));
+    if let Some(description) = &ontology.description {
+        lines.push(String::new());
+        push_text(&mut lines, description);
+    }
+    if let Some(context) = &ontology.ai_context {
+        lines.push(String::new());
+        lines.push("## AI context".to_owned());
+        lines.push(String::new());
+        render_ai_context(&mut lines, context);
+    }
+    if !ontology.requires.is_empty() {
+        lines.push(String::new());
+        lines.push("## Requires".to_owned());
+        lines.push(String::new());
+        push_code_list(&mut lines, "- Requires:", &ontology.requires);
+    }
+    if !ontology.prefixes.is_empty() {
+        lines.push(String::new());
+        lines.push("## Prefixes".to_owned());
+        lines.push(String::new());
+        for (prefix, iri) in &ontology.prefixes {
+            lines.push(format!("- `{prefix}`: `{iri}`"));
+        }
+    }
+    lines.push(String::new());
+    lines.push("## Concepts".to_owned());
+    for concept in &ontology.concepts {
+        render_ontology_concept(&mut lines, concept);
+    }
+    if let Some(span) = &ontology.annotations {
+        lines.push(String::new());
+        lines.push("## Annotations".to_owned());
+        lines.push(String::new());
+        lines.push("- Annotations:".to_owned());
+        push_fence(&mut lines, span);
+    }
+    if ontology.mappings_count > 0 {
+        lines.push(String::new());
+        lines.push("## Ontology mappings".to_owned());
+        lines.push(String::new());
+        lines.push(format!(
+            "- The document carries {} embedded ontology {}, preserved in the stored copy and not rendered.",
+            ontology.mappings_count,
+            if ontology.mappings_count == 1 {
+                "mapping"
+            } else {
+                "mappings"
+            }
+        ));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Render one ontology concept under its authored heading, its
+/// relationships grouped under it.
+fn render_ontology_concept(lines: &mut Vec<String>, concept: &OntologyConcept) {
+    lines.push(String::new());
+    lines.push("### Concept".to_owned());
+    lines.push(String::new());
+    lines.push(format!("- Name: `{}`", concept.name));
+    lines.push(format!("- Type: {}", concept.kind.as_str()));
+    if !concept.extends.is_empty() {
+        lines.push(format!("- Extends: {}", backticked(&concept.extends)));
+    }
+    if !concept.identify_by.is_empty() {
+        lines.push(format!(
+            "- Identify by: {}",
+            backticked(&concept.identify_by)
+        ));
+    }
+    if let Some(iri) = &concept.iri {
+        lines.push(format!("- IRI: `{iri}`"));
+    }
+    push_code_list(lines, "- Derived by:", &concept.derived_by);
+    push_code_list(lines, "- Requires:", &concept.requires);
+    if let Some(description) = &concept.description {
+        push_labelled(lines, "- Description:", description);
+    }
+    if let Some(span) = &concept.annotations {
+        lines.push("- Annotations:".to_owned());
+        push_fence(lines, span);
+    }
+    if !concept.relationships.is_empty() {
+        lines.push(String::new());
+        lines.push("#### Relationships".to_owned());
+        for relationship in &concept.relationships {
+            render_ontology_relationship(lines, relationship);
+        }
+    }
+}
+
+/// Render one ontology relationship under its authored heading.
+/// The roles the document lists are the additional roles; the
+/// first role is always the containing concept and stands
+/// unnamed in the document.
+fn render_ontology_relationship(lines: &mut Vec<String>, relationship: &OntologyRelationship) {
+    lines.push(String::new());
+    lines.push("##### Relationship".to_owned());
+    lines.push(String::new());
+    lines.push(format!("- Name: `{}`", relationship.name));
+    if !relationship.roles.is_empty() {
+        lines.push("- Roles:".to_owned());
+        for role in &relationship.roles {
+            let line = match &role.name {
+                Some(name) => format!("  - `{}` as `{name}`", role.concept),
+                None => format!("  - `{}`", role.concept),
+            };
+            lines.push(line);
+            if let Some(span) = &role.annotations {
+                lines.push("    - Annotations:".to_owned());
+                push_fence(lines, span);
+            }
+        }
+    }
+    if let Some(multiplicity) = &relationship.multiplicity {
+        lines.push(format!("- Multiplicity: {multiplicity}"));
+    }
+    render_verbalizes(lines, &relationship.verbalizes);
+    if let Some(iri) = &relationship.iri {
+        lines.push(format!("- IRI: `{iri}`"));
+    }
+    push_code_list(lines, "- Derived by:", &relationship.derived_by);
+    push_code_list(lines, "- Requires:", &relationship.requires);
+    if let Some(description) = &relationship.description {
+        push_labelled(lines, "- Description:", description);
+    }
+    if let Some(span) = &relationship.annotations {
+        lines.push("- Annotations:".to_owned());
+        push_fence(lines, span);
+    }
+}
+
+/// Render a relationship's verbalizes list, one authored line
+/// when every entry is a single line and the blockquoted form
+/// under the label when any entry is not, the neutralization
+/// rule applied to natural language text.
+fn render_verbalizes(lines: &mut Vec<String>, verbalizes: &[String]) {
+    if verbalizes.iter().all(|entry| !needs_quote(entry)) {
+        lines.push(format!("- Verbalizes: {}", backticked(verbalizes)));
+    } else {
+        lines.push("- Verbalizes:".to_owned());
+        for entry in verbalizes {
+            push_quoted(lines, entry);
         }
     }
 }
