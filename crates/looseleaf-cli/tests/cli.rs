@@ -497,7 +497,7 @@ fn import_osi_refusals_exit_one_and_usage_errors_exit_two() {
     assert!(
         outcome
             .stderr
-            .contains("usage: looseleaf import-osi <bundle> --document <path> --at <timestamp>"),
+            .contains("usage: looseleaf import-osi <bundle> --document <path> --at <timestamp> [--lockfile <path>]"),
         "stderr: {}",
         outcome.stderr
     );
@@ -638,7 +638,165 @@ fn import_ogs_refusals_exit_one_and_usage_errors_exit_two() {
     assert!(
         outcome
             .stderr
-            .contains("usage: looseleaf import-ogs <bundle> --document <path> --at <timestamp>"),
+            .contains("usage: looseleaf import-ogs <bundle> --document <path> --at <timestamp> [--lockfile <path>]"),
+        "stderr: {}",
+        outcome.stderr
+    );
+    let _ = fs::remove_file(&document);
+}
+
+/// Write one lockfile's bytes beside the test documents and
+/// return its path, in the document helpers' shape.
+fn lockfile_file(name: &str, bytes: &[u8]) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "looseleaf-cli-lockfile-{name}-{}.json",
+        std::process::id()
+    ));
+    fs::write(&path, bytes).expect("write the lockfile");
+    path
+}
+
+/// One fetch's lockfile bytes, standing in for the ohi.lock.json
+/// that pinned the document's fetch.
+const LOCK_BYTES: &[u8] = b"{\"format_version\":2,\"files\":[]}\n";
+
+#[test]
+fn import_osi_with_a_lockfile_stores_it_and_prints_the_imported_line() {
+    let dir = fixture_copy("import-osi-lockfile");
+    let document = osi_document("lockfile-sales", OSI_DOC);
+    let document_arg = document.to_str().expect("the document path is UTF-8");
+    let lockfile = lockfile_file("osi", LOCK_BYTES);
+    let lockfile_arg = lockfile.to_str().expect("the lockfile path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T10:00:00Z",
+            "--lockfile",
+            lockfile_arg,
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model imported, sales_model into curated/sales-model.md\n"
+    );
+    assert_eq!(
+        fs::read(dir.join("curated/sales-model.lock.json")).expect("the stored lockfile"),
+        LOCK_BYTES,
+        "the lockfile bytes stand verbatim"
+    );
+    let concept = fs::read_to_string(dir.join("curated/sales-model.md")).expect("read the concept");
+    assert!(
+        concept.contains("x-looseleaf-osi-lockfile: curated/sales-model.lock.json"),
+        "the marker names the lockfile:\n{concept}"
+    );
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T12:00:00Z",
+            "--lockfile",
+            lockfile_arg,
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model already imported, sales_model in curated/sales-model.md\n"
+    );
+    let _ = fs::remove_file(&document);
+    let _ = fs::remove_file(&lockfile);
+}
+
+#[test]
+fn import_ogs_with_a_lockfile_stores_it_and_prints_the_imported_line() {
+    let dir = fixture_copy("import-ogs-lockfile");
+    let document = ogs_document("lockfile-movies", OGS_DOC);
+    let document_arg = document.to_str().expect("the document path is UTF-8");
+    let lockfile = lockfile_file("ogs", LOCK_BYTES);
+    let lockfile_arg = lockfile.to_str().expect("the lockfile path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-ogs",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T10:00:00Z",
+            "--lockfile",
+            lockfile_arg,
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model imported, movies into curated/movies.md\n"
+    );
+    assert_eq!(
+        fs::read(dir.join("curated/movies.lock.json")).expect("the stored lockfile"),
+        LOCK_BYTES,
+        "the lockfile bytes stand verbatim"
+    );
+    let concept = fs::read_to_string(dir.join("curated/movies.md")).expect("read the concept");
+    assert!(
+        concept.contains("x-looseleaf-ogs-lockfile: curated/movies.lock.json"),
+        "the marker names the lockfile:\n{concept}"
+    );
+    let _ = fs::remove_file(&document);
+    let _ = fs::remove_file(&lockfile);
+}
+
+#[test]
+fn import_lockfile_refusals_and_usage_errors_keep_their_exit_codes() {
+    let dir = fixture_copy("import-lockfile-refusal");
+    let document = osi_document("lockfile-refusal", OSI_DOC);
+    let document_arg = document.to_str().expect("the document path is UTF-8");
+    let missing = std::env::temp_dir().join(format!(
+        "looseleaf-cli-lockfile-missing-{}.json",
+        std::process::id()
+    ));
+    let missing_arg = missing.to_str().expect("the lockfile path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T10:00:00Z",
+            "--lockfile",
+            missing_arg,
+        ],
+    );
+    assert_eq!(outcome.code, 1, "stdout: {}", outcome.stdout);
+    assert!(
+        outcome.stderr.contains("could not import the model, "),
+        "stderr: {}",
+        outcome.stderr
+    );
+    let outcome = run(
+        &dir,
+        &[
+            "import-osi",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T10:00:00Z",
+            "--lockfile",
+        ],
+    );
+    assert_eq!(outcome.code, 2, "stderr: {}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains(
+            "usage: looseleaf import-osi <bundle> --document <path> --at <timestamp> [--lockfile <path>]"
+        ),
         "stderr: {}",
         outcome.stderr
     );
