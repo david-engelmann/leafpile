@@ -503,3 +503,144 @@ fn import_osi_refusals_exit_one_and_usage_errors_exit_two() {
     );
     let _ = fs::remove_file(&document);
 }
+
+const OGS_DOC: &str = r#"{
+  "schema": "https://neo4j.com/docs/ontology-graph-spec/1.0.0/schema.json",
+  "version": "1",
+  "id": "movies",
+  "name": "Movies",
+  "nodes": {
+    "person": {
+      "label": "Person",
+      "properties": {
+        "name": {"type": "STRING", "must_exist": true}
+      }
+    }
+  }
+}
+"#;
+
+fn ogs_document(name: &str, text: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "looseleaf-cli-ogs-{name}-{}.json",
+        std::process::id()
+    ));
+    fs::write(&path, text).expect("write the OGS document");
+    path
+}
+
+#[test]
+fn import_ogs_prints_its_pinned_lines() {
+    let dir = fixture_copy("import-ogs");
+    let document = ogs_document("movies", OGS_DOC);
+    let document_arg = document.to_str().expect("the document path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-ogs",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T10:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model imported, movies into curated/movies.md\n"
+    );
+    assert!(
+        dir.join("curated/movies.ogs.json").exists(),
+        "the stored copy stands beside the concept"
+    );
+    let outcome = run(
+        &dir,
+        &[
+            "import-ogs",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T11:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model already imported, movies in curated/movies.md\n"
+    );
+    // A changed document re-imports, and a verification stamped in
+    // between is named as dropped on the re-import line.
+    let outcome = run(
+        &dir,
+        &[
+            "stamp-verified",
+            "--path",
+            "curated/movies.md",
+            "--by",
+            "process:looseleaf-synthesis",
+            "--at",
+            "2026-11-29T11:30:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    let changed = ogs_document(
+        "movies-changed",
+        &OGS_DOC.replace("\"version\": \"1\"", "\"version\": \"2\""),
+    );
+    let changed_arg = changed.to_str().expect("the document path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-ogs",
+            "--document",
+            changed_arg,
+            "--at",
+            "2026-11-29T12:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "model re-imported, movies into curated/movies.md, dropped verified\n"
+    );
+    let _ = fs::remove_file(&document);
+    let _ = fs::remove_file(&changed);
+}
+
+#[test]
+fn import_ogs_refusals_exit_one_and_usage_errors_exit_two() {
+    let dir = fixture_copy("import-ogs-refusal");
+    let document = ogs_document(
+        "bad-schema",
+        &OGS_DOC.replace("1.0.0/schema.json", "1.2.0/schema.json"),
+    );
+    let document_arg = document.to_str().expect("the document path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-ogs",
+            "--document",
+            document_arg,
+            "--at",
+            "2026-11-29T10:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 1, "stdout: {}", outcome.stdout);
+    assert!(
+        outcome.stderr.contains(
+            "could not import the model, the document declares the schema https://neo4j.com/docs/ontology-graph-spec/1.2.0/schema.json"
+        ),
+        "stderr: {}",
+        outcome.stderr
+    );
+    let outcome = run(&dir, &["import-ogs", "--document", document_arg]);
+    assert_eq!(outcome.code, 2, "stderr: {}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .contains("usage: looseleaf import-ogs <bundle> --document <path> --at <timestamp>"),
+        "stderr: {}",
+        outcome.stderr
+    );
+    let _ = fs::remove_file(&document);
+}

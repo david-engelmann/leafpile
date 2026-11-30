@@ -23,7 +23,10 @@
 //! human gate has decided, in the profile's shape. The
 //! `import-osi` subcommand imports an OSI semantic model document
 //! as one curated concept per model, storing the document's bytes
-//! beside each concept as its provenance. Arguments are
+//! beside each concept as its provenance. The `import-ogs`
+//! subcommand imports a Neo4j ontology document as one curated
+//! concept for its model, storing the document's bytes beside the
+//! concept as its provenance. Arguments are
 //! strict. Anything the tool does not recognise is a usage error with
 //! exit code 2, never something silently ignored, and a non-UTF-8
 //! argument is reported rather than panicking, because a bundle path
@@ -61,10 +64,11 @@ fn main() -> ExitCode {
         "queue" => run_queue(&args[1..]),
         "deprecate" => run_deprecate(&args[1..]),
         "import-osi" => run_import_osi(&args[1..]),
+        "import-ogs" => run_import_ogs(&args[1..]),
         other => {
             eprintln!("unknown subcommand {other}");
             eprintln!(
-                "usage: looseleaf [check <bundle>] [write-registry <bundle> --at <timestamp>] [write-indexes <bundle>] [write-root-index <bundle>] [append-log <bundle> --date <date> --entry <text> [--layer <curated|daily>]] [staleness <bundle> --at <timestamp>] [promote <bundle> --claim <id> --to <path> [--reason <text>]] [stamp-generated <bundle> --path <path> --at <timestamp> [--by <actor>]] [stamp-verified <bundle> --path <path> --by <actor> --at <timestamp>] [write-report <bundle> --at <timestamp> --section <token> --entry <text>] [queue <bundle> --at <timestamp> [--changed <path>]...] [deprecate <bundle> --path <path> --superseded-by <path> --at <timestamp>] [import-osi <bundle> --document <path> --at <timestamp>]"
+                "usage: looseleaf [check <bundle>] [write-registry <bundle> --at <timestamp>] [write-indexes <bundle>] [write-root-index <bundle>] [append-log <bundle> --date <date> --entry <text> [--layer <curated|daily>]] [staleness <bundle> --at <timestamp>] [promote <bundle> --claim <id> --to <path> [--reason <text>]] [stamp-generated <bundle> --path <path> --at <timestamp> [--by <actor>]] [stamp-verified <bundle> --path <path> --by <actor> --at <timestamp>] [write-report <bundle> --at <timestamp> --section <token> --entry <text>] [queue <bundle> --at <timestamp> [--changed <path>]...] [deprecate <bundle> --path <path> --superseded-by <path> --at <timestamp>] [import-osi <bundle> --document <path> --at <timestamp>] [import-ogs <bundle> --document <path> --at <timestamp>]"
             );
             ExitCode::from(2)
         }
@@ -522,6 +526,60 @@ fn run_import_osi(args: &[OsString]) -> ExitCode {
                         println!("model already imported, {name} in {path}");
                     }
                     looseleaf_core::osi::ImportOutcome::Reimported {
+                        dropped_verified,
+                        dropped_stale_after,
+                    } => {
+                        let drops = match (dropped_verified, dropped_stale_after) {
+                            (true, true) => ", dropped verified and stale_after",
+                            (true, false) => ", dropped verified",
+                            (false, true) => ", dropped stale_after",
+                            (false, false) => "",
+                        };
+                        println!("model re-imported, {name} into {path}{drops}");
+                    }
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("could not import the model, {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_import_ogs(args: &[OsString]) -> ExitCode {
+    let shape_ok = args.len() == 5
+        && args[1].to_str() == Some("--document")
+        && args[3].to_str() == Some("--at");
+    if !shape_ok {
+        eprintln!("usage: looseleaf import-ogs <bundle> --document <path> --at <timestamp>");
+        return ExitCode::from(2);
+    }
+    let (Some(document), Some(at)) = (args[2].to_str(), args[4].to_str()) else {
+        eprintln!("the --document and --at values must be valid UTF-8");
+        return ExitCode::from(2);
+    };
+    let text = match std::fs::read_to_string(document) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("could not import the model, {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match looseleaf_core::ogs::import_ogs(Path::new(&args[0]), &text, document, at) {
+        Ok(models) => {
+            for model in &models {
+                let name = escape_line_field(&model.name);
+                let path = escape_line_field(&model.path);
+                match model.outcome {
+                    looseleaf_core::ogs::ImportOutcome::Imported => {
+                        println!("model imported, {name} into {path}");
+                    }
+                    looseleaf_core::ogs::ImportOutcome::AlreadyImported => {
+                        println!("model already imported, {name} in {path}");
+                    }
+                    looseleaf_core::ogs::ImportOutcome::Reimported {
                         dropped_verified,
                         dropped_stale_after,
                     } => {

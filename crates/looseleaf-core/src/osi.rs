@@ -469,7 +469,7 @@ fn preserved_blocks(text: &str, frontmatter: &Frontmatter) -> Vec<String> {
 /// The key of a top-level frontmatter entry line, when the line is
 /// one. The key rule is the frontmatter parser's own, shared
 /// through `is_valid_key`, so this reader cannot diverge from it.
-fn top_entry_key(line: &str) -> Option<String> {
+pub(crate) fn top_entry_key(line: &str) -> Option<String> {
     if line.starts_with([' ', '\t']) {
         return None;
     }
@@ -506,7 +506,7 @@ fn derived_paths(model_name: &str) -> Result<(String, String), String> {
 /// The slug a model name derives. The name is lowercased, runs of
 /// characters outside lowercase letters, digits and dashes collapse
 /// to single dashes, and leading and trailing dashes are trimmed.
-fn slug_of(name: &str) -> String {
+pub(crate) fn slug_of(name: &str) -> String {
     let mut slug = String::new();
     let mut last_was_dash = true;
     for ch in name.chars().flat_map(char::to_lowercase) {
@@ -608,16 +608,16 @@ fn check_indentation(line: &Line) -> Result<(), String> {
 /// value, the raw token for an inline value and the raw lines for
 /// a block value, which extension data renders verbatim.
 #[derive(Debug, Clone, PartialEq)]
-struct Node {
+pub(crate) struct Node {
     /// The exact source text of the value.
-    span: String,
+    pub(crate) span: String,
     /// The node's shape and content.
-    kind: NodeKind,
+    pub(crate) kind: NodeKind,
 }
 
 /// The shape of a parsed YAML node.
 #[derive(Debug, Clone, PartialEq)]
-enum NodeKind {
+pub(crate) enum NodeKind {
     /// A scalar, decoded.
     Scalar(String),
     /// A sequence, in document order.
@@ -628,7 +628,7 @@ enum NodeKind {
 
 impl Node {
     /// A scalar node with its decoded text and source span.
-    fn scalar(text: String, span: String) -> Node {
+    pub(crate) fn scalar(text: String, span: String) -> Node {
         Node {
             span,
             kind: NodeKind::Scalar(text),
@@ -636,7 +636,7 @@ impl Node {
     }
 
     /// The entries when this node is a mapping.
-    fn as_map(&self) -> Option<&[(String, Node)]> {
+    pub(crate) fn as_map(&self) -> Option<&[(String, Node)]> {
         match &self.kind {
             NodeKind::Map(entries) => Some(entries),
             NodeKind::Scalar(_) | NodeKind::List(_) => None,
@@ -644,7 +644,7 @@ impl Node {
     }
 
     /// The items when this node is a sequence.
-    fn as_list(&self) -> Option<&[Node]> {
+    pub(crate) fn as_list(&self) -> Option<&[Node]> {
         match &self.kind {
             NodeKind::List(items) => Some(items),
             NodeKind::Scalar(_) | NodeKind::Map(_) => None,
@@ -652,7 +652,7 @@ impl Node {
     }
 
     /// The text when this node is a scalar.
-    fn as_scalar(&self) -> Option<&str> {
+    pub(crate) fn as_scalar(&self) -> Option<&str> {
         match &self.kind {
             NodeKind::Scalar(text) => Some(text),
             NodeKind::List(_) | NodeKind::Map(_) => None,
@@ -660,13 +660,13 @@ impl Node {
     }
 
     /// Look up a key in a mapping node.
-    fn get(&self, key: &str) -> Option<&Node> {
+    pub(crate) fn get(&self, key: &str) -> Option<&Node> {
         self.as_map().and_then(|entries| child(entries, key))
     }
 }
 
 /// Look up a key in mapping entries.
-fn child<'a>(entries: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
+pub(crate) fn child<'a>(entries: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
     entries
         .iter()
         .find(|(name, _)| name == key)
@@ -677,7 +677,7 @@ fn child<'a>(entries: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
 /// directives are refused up front, because a block scalar's
 /// content lines are read raw further down and a marker at
 /// column zero can only be a marker.
-fn parse_yaml(text: &str) -> Result<Node, String> {
+pub(crate) fn parse_yaml(text: &str) -> Result<Node, String> {
     let lines = logical_lines(text);
     for line in &lines {
         if line.indent == 0 {
@@ -1833,7 +1833,7 @@ enum AiValue {
 /// render inside authored lines and print in command output. The
 /// set is the crate's shared `SEPARATOR_CHARS`, the same set the
 /// re-verification queue refuses in its paths.
-fn check_name(name: &str, what: &str) -> Result<(), String> {
+pub(crate) fn check_name(name: &str, what: &str) -> Result<(), String> {
     if name.chars().any(|ch| SEPARATOR_CHARS.contains(&ch)) {
         return Err(format!(
             "the {what} {name} carries a separator character, which a name in the bundle cannot carry"
@@ -1843,7 +1843,7 @@ fn check_name(name: &str, what: &str) -> Result<(), String> {
 }
 
 /// The entries of a node that must be a mapping.
-fn entries_of<'a>(node: &'a Node, what: &str) -> Result<&'a [(String, Node)], String> {
+pub(crate) fn entries_of<'a>(node: &'a Node, what: &str) -> Result<&'a [(String, Node)], String> {
     node.as_map()
         .ok_or_else(|| format!("{what} is not a mapping"))
 }
@@ -2768,7 +2768,7 @@ fn render_ai_context(lines: &mut Vec<String>, context: &AiContext) {
 }
 
 /// Join names as backticked items in one authored line.
-fn backticked(names: &[String]) -> String {
+pub(crate) fn backticked(names: &[String]) -> String {
     names
         .iter()
         .map(|name| format!("`{name}`"))
@@ -2779,7 +2779,7 @@ fn backticked(names: &[String]) -> String {
 /// Whether a document-derived string must render blockquoted,
 /// because it carries line breaks or its first line could stand
 /// as a heading, a list item or a fence if it opened a body line.
-fn needs_quote(text: &str) -> bool {
+pub(crate) fn needs_quote(text: &str) -> bool {
     text.contains('\n')
         || text.contains('\r')
         || text.starts_with('#')
@@ -2790,7 +2790,7 @@ fn needs_quote(text: &str) -> bool {
 
 /// Render a string as a standalone paragraph, blockquoted when
 /// the neutralization rule requires it.
-fn push_text(lines: &mut Vec<String>, text: &str) {
+pub(crate) fn push_text(lines: &mut Vec<String>, text: &str) {
     if needs_quote(text) {
         push_quoted(lines, text);
     } else {
@@ -2800,7 +2800,7 @@ fn push_text(lines: &mut Vec<String>, text: &str) {
 
 /// Render a string after an authored label, inline when it is a
 /// single line and blockquoted under the label when it is not.
-fn push_labelled(lines: &mut Vec<String>, label: &str, text: &str) {
+pub(crate) fn push_labelled(lines: &mut Vec<String>, label: &str, text: &str) {
     if needs_quote(text) {
         lines.push(label.to_owned());
         push_quoted(lines, text);
@@ -2812,7 +2812,7 @@ fn push_labelled(lines: &mut Vec<String>, label: &str, text: &str) {
 /// Render an expression text after an authored label, in backticks
 /// when it is a single line and blockquoted under the label when
 /// it is not.
-fn push_code(lines: &mut Vec<String>, label: &str, text: &str) {
+pub(crate) fn push_code(lines: &mut Vec<String>, label: &str, text: &str) {
     if needs_quote(text) {
         lines.push(label.to_owned());
         push_quoted(lines, text);
@@ -2825,7 +2825,7 @@ fn push_code(lines: &mut Vec<String>, label: &str, text: &str) {
 /// blockquoted line by line, because the claim scanner reads
 /// fences as ordinary lines and only the quotation prefix keeps a
 /// document line from standing at the start of a body line.
-fn push_fence(lines: &mut Vec<String>, span: &str) {
+pub(crate) fn push_fence(lines: &mut Vec<String>, span: &str) {
     lines.push("> ```".to_owned());
     push_quoted(lines, span);
     lines.push("> ```".to_owned());
@@ -2833,7 +2833,7 @@ fn push_fence(lines: &mut Vec<String>, span: &str) {
 
 /// Render a string blockquoted in full, each of its lines prefixed
 /// as a quotation, the neutralization rule's one move.
-fn push_quoted(lines: &mut Vec<String>, text: &str) {
+pub(crate) fn push_quoted(lines: &mut Vec<String>, text: &str) {
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
         if line.is_empty() {
