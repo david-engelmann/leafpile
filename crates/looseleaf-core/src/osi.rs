@@ -333,7 +333,7 @@ impl Unit<'_> {
     /// The body of the unit's concept as it stands in the file,
     /// the leading blank line after the frontmatter fence
     /// included.
-    fn body_in_file(&self, stored_rel: &str) -> String {
+    fn rendered_body(&self, stored_rel: &str) -> String {
         match self {
             Unit::Semantic { model, shape } => body_in_file(model, *shape, stored_rel),
             Unit::Ontology { model } => ontology_body_in_file(model, stored_rel),
@@ -363,6 +363,7 @@ fn form_label(form: &str) -> &str {
     match form {
         "semantic-model" => "semantic model",
         "ontology" => "ontology",
+        "" => "unmarked import",
         other => other,
     }
 }
@@ -456,7 +457,10 @@ fn write_concept(root: &Path, write: &ModelWrite<'_>) -> std::io::Result<()> {
         write.names_lockfile.then_some(write.lock_rel),
         write.preserved,
     );
-    let text = format!("{frontmatter}{}", write.unit.body_in_file(write.stored_rel));
+    let text = format!(
+        "{frontmatter}{}",
+        write.unit.rendered_body(write.stored_rel)
+    );
     write_via_temp(&root.join(write.concept_rel), &text)
 }
 
@@ -756,12 +760,12 @@ fn check_body_untouched(
                     model: stored,
                     shape: *shape,
                 }
-                .body_in_file(stored_rel)
+                .rendered_body(stored_rel)
             }),
         (ParsedDocument::Ontology { ontology }, Unit::Ontology { .. })
             if ontology.name == unit.name() =>
         {
-            Some(Unit::Ontology { model: ontology }.body_in_file(stored_rel))
+            Some(Unit::Ontology { model: ontology }.rendered_body(stored_rel))
         }
         _ => None,
     };
@@ -1193,7 +1197,7 @@ impl Parser {
         } else {
             self.pos = index + 1;
             let (text, span) = self.parse_plain_scalar(&content, indent)?;
-            Ok(Node::scalar(text, span))
+            Ok(plain_scalar(text, span))
         }
     }
 
@@ -2500,6 +2504,12 @@ fn parse_family(document: &str) -> Result<ParsedDocument, String> {
     if root.as_map().is_none() {
         return Err("the document's root is not a mapping".to_owned());
     }
+    if root.get("semantic_model").is_some() && root.get("ontology").is_some() {
+        return Err(
+            "the document carries both a semantic_model member and an ontology member, and no OSI document shape carries both"
+                .to_owned(),
+        );
+    }
     if root.get("semantic_model").is_some() {
         let (shape, models) = parse_semantic_models(&root)?;
         return Ok(ParsedDocument::Semantic { shape, models });
@@ -2847,12 +2857,20 @@ fn extract_ai_context(
     let Some(node) = child(entries, "ai_context") else {
         return Ok(None);
     };
+    if matches!(&node.kind, NodeKind::Scalar(text) if text.is_empty()) && node.span.is_empty() {
+        return Ok(None);
+    }
     match &node.kind {
         NodeKind::Scalar(text) => Ok(Some(AiContext::Text(text.clone()))),
         NodeKind::Map(entries) => {
             let mut out = Vec::new();
             for (key, value) in entries {
                 check_name(key, "ai_context key")?;
+                if matches!(&value.kind, NodeKind::Scalar(text) if text.is_empty())
+                    && value.span.is_empty()
+                {
+                    continue;
+                }
                 let value = match &value.kind {
                     NodeKind::Scalar(text) => AiValue::Text(text.clone()),
                     NodeKind::List(items) => extract_ai_items(items, value),
@@ -3337,6 +3355,7 @@ fn extract_prefixes(
         if iri.is_empty() {
             return Err(format!("the prefix {prefix} of {owner} carries no IRI"));
         }
+        check_name(iri, "prefix IRI")?;
         out.push((prefix.clone(), iri.to_owned()));
     }
     Ok(out)
@@ -3995,6 +4014,15 @@ fn render_ai_context(lines: &mut Vec<String>, context: &AiContext) {
 /// written file, the blank line after the frontmatter fence
 /// included, so the re-import's edit check compares the same
 /// bytes the writer wrote.
+/// Push one labelled code line per expression, the ontology
+/// renderers' shared treatment of the `requires` and
+/// `derived_by` lists at every level.
+fn push_code_list(lines: &mut Vec<String>, label: &str, expressions: &[String]) {
+    for expression in expressions {
+        push_code(lines, label, expression);
+    }
+}
+
 fn ontology_body_in_file(ontology: &Ontology, stored_rel: &str) -> String {
     format!("\n{}", render_ontology_body(ontology, stored_rel))
 }
@@ -4023,9 +4051,7 @@ fn render_ontology_body(ontology: &Ontology, stored_rel: &str) -> String {
         lines.push(String::new());
         lines.push("## Requires".to_owned());
         lines.push(String::new());
-        for expression in &ontology.requires {
-            push_code(&mut lines, "- Requires:", expression);
-        }
+        push_code_list(&mut lines, "- Requires:", &ontology.requires);
     }
     if !ontology.prefixes.is_empty() {
         lines.push(String::new());
@@ -4086,12 +4112,8 @@ fn render_ontology_concept(lines: &mut Vec<String>, concept: &OntologyConcept) {
     if let Some(iri) = &concept.iri {
         lines.push(format!("- IRI: `{iri}`"));
     }
-    for expression in &concept.derived_by {
-        push_code(lines, "- Derived by:", expression);
-    }
-    for expression in &concept.requires {
-        push_code(lines, "- Requires:", expression);
-    }
+    push_code_list(lines, "- Derived by:", &concept.derived_by);
+    push_code_list(lines, "- Requires:", &concept.requires);
     if let Some(description) = &concept.description {
         push_labelled(lines, "- Description:", description);
     }
@@ -4138,12 +4160,8 @@ fn render_ontology_relationship(lines: &mut Vec<String>, relationship: &Ontology
     if let Some(iri) = &relationship.iri {
         lines.push(format!("- IRI: `{iri}`"));
     }
-    for expression in &relationship.derived_by {
-        push_code(lines, "- Derived by:", expression);
-    }
-    for expression in &relationship.requires {
-        push_code(lines, "- Requires:", expression);
-    }
+    push_code_list(lines, "- Derived by:", &relationship.derived_by);
+    push_code_list(lines, "- Requires:", &relationship.requires);
     if let Some(description) = &relationship.description {
         push_labelled(lines, "- Description:", description);
     }

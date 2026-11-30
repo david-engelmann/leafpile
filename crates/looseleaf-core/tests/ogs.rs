@@ -1469,3 +1469,21 @@ fn a_stripped_lockfile_sources_entry_refuses_on_the_no_op_path() {
         "the stripped concept stands untouched"
     );
 }
+
+#[test]
+fn yaml_null_tokens_below_their_keys_read_as_nulls() {
+    // A value standing on the line below its key takes the
+    // same classification as a value on the key's own line.
+    for token in ["null", "~"] {
+        let dir = copy(&format!("yaml-null-below-{token}"));
+        let before = bundle_files(&dir);
+        let document = DOC_YAML.replace("version: 1.0.0", &format!("version:\n  {token}"));
+        let error = import_ogs(&dir, &document, "models/movies.yaml", AT_ONE, None)
+            .expect_err("the import refuses");
+        assert!(
+            error.to_string().contains("carries no version"),
+            "the below-key {token} refuses as an empty value does, got: {error}"
+        );
+        assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    }
+}

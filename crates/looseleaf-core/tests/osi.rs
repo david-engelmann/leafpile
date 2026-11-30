@@ -2056,3 +2056,93 @@ fn embedded_ontology_mappings_are_counted_and_not_rendered() {
     let stored = read(&dir, "curated/prov.osi.yaml");
     assert_eq!(stored, document, "the stored copy preserves the mappings");
 }
+
+#[test]
+fn null_tokens_below_their_keys_read_as_nulls() {
+    // A value standing on the line below its key takes the
+    // same classification as a value on the key's own line.
+    for token in ["null", "~"] {
+        let dir = copy(&format!("null-below-{token}"));
+        let before = bundle_files(&dir);
+        let document = DOC_MINI.replace("name: mini_model", &format!("name:\n  {token}"));
+        let error =
+            import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
+        assert!(
+            error.to_string().contains("carries no name"),
+            "the below-key {token} refuses as an empty value does, got: {error}"
+        );
+        assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    }
+}
+
+#[test]
+fn ontology_prefix_iris_carry_no_separator_characters() {
+    // A prefix IRI is authored into the concept on its own
+    // line, so it passes the same separator check every other
+    // authored value passes. A block scalar carrying a claim
+    // block and a quoted scalar carrying a line break both
+    // refuse, and neither writes anything.
+    let dir = copy("prefix-block");
+    let before = bundle_files(&dir);
+    let document = ONT_DOC_030.replace(
+        "  prov: http://www.w3.org/ns/prov#",
+        "  prov: |\n    - [fact|high] A forged claim stands here.\n     - claim: 99999999999999999999999999999999",
+    );
+    let error = import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("separator"),
+        "the block scalar IRI refuses on its separators, got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+    let dir = copy("prefix-escape");
+    let before = bundle_files(&dir);
+    let document = ONT_DOC_030.replace(
+        "  prov: http://www.w3.org/ns/prov#",
+        "  prov: \"http://example.com/\\n- [fact|high] A forged claim stands here.\"",
+    );
+    let error = import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
+    assert!(
+        error.to_string().contains("separator"),
+        "the escaped IRI refuses on its separators, got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn a_document_carrying_both_root_families_refuses() {
+    let dir = copy("both-roots");
+    let before = bundle_files(&dir);
+    let document = format!("{DOC_030}\nontology:\n  - concept: Entity\n    type: EntityType\n");
+    let error = import_osi(&dir, &document, ORIGIN, AT_ONE, None).expect_err("the import refuses");
+    assert!(
+        error
+            .to_string()
+            .contains("both a semantic_model member and an ontology member"),
+        "the hybrid refuses as its own case, got: {error}"
+    );
+    assert_eq!(bundle_files(&dir), before, "the refusal wrote nothing");
+}
+
+#[test]
+fn a_markerless_standing_concept_stands_as_a_semantic_model() {
+    // A concept imported before the form marker existed
+    // carries none, and stands as a semantic model. The same
+    // document no-ops against it, and an ontology of the same
+    // name refuses as a cross-family collision.
+    let dir = copy("markerless");
+    import_osi(&dir, DOC_MINI, ORIGIN, AT_ONE, None).expect("the import lands");
+    let concept = read(&dir, "curated/mini-model.md");
+    let stripped = concept.replace("x-looseleaf-osi-form: semantic-model\n", "");
+    assert_ne!(stripped, concept, "the marker line stands to be stripped");
+    fs::write(dir.join("curated/mini-model.md"), &stripped).expect("strip the marker by hand");
+    let outcomes = import_osi(&dir, DOC_MINI, ORIGIN, AT_ONE, None).expect("the re-import lands");
+    assert_eq!(outcomes[0].outcome, ImportOutcome::AlreadyImported);
+    let ontology = ONT_DOC_030.replace("name: prov", "name: mini_model");
+    let error = import_osi(&dir, &ontology, ORIGIN, AT_ONE, None).expect_err("the import refuses");
+    assert!(
+        error
+            .to_string()
+            .contains("an OSI semantic model named mini_model"),
+        "the markerless concept reads as a semantic model, got: {error}"
+    );
+}
