@@ -26,7 +26,10 @@
 //! beside each concept as its provenance. The `import-ogs`
 //! subcommand imports a Neo4j ontology document as one curated
 //! concept for its model, storing the document's bytes beside the
-//! concept as its provenance. Arguments are
+//! concept as its provenance. The `import-mem` subcommand imports
+//! a Portable Memory bundle directory as one curated concept,
+//! storing the bundle's files beside the concept as its
+//! provenance tree. Arguments are
 //! strict. Anything the tool does not recognise is a usage error with
 //! exit code 2, never something silently ignored, and a non-UTF-8
 //! argument is reported rather than panicking, because a bundle path
@@ -65,10 +68,11 @@ fn main() -> ExitCode {
         "deprecate" => run_deprecate(&args[1..]),
         "import-osi" => run_import_osi(&args[1..]),
         "import-ogs" => run_import_ogs(&args[1..]),
+        "import-mem" => run_import_mem(&args[1..]),
         other => {
             eprintln!("unknown subcommand {other}");
             eprintln!(
-                "usage: looseleaf [check <bundle>] [write-registry <bundle> --at <timestamp>] [write-indexes <bundle>] [write-root-index <bundle>] [append-log <bundle> --date <date> --entry <text> [--layer <curated|daily>]] [staleness <bundle> --at <timestamp>] [promote <bundle> --claim <id> --to <path> [--reason <text>]] [stamp-generated <bundle> --path <path> --at <timestamp> [--by <actor>]] [stamp-verified <bundle> --path <path> --by <actor> --at <timestamp>] [write-report <bundle> --at <timestamp> --section <token> --entry <text>] [queue <bundle> --at <timestamp> [--changed <path>]...] [deprecate <bundle> --path <path> --superseded-by <path> --at <timestamp>] [import-osi <bundle> --document <path> --at <timestamp> [--lockfile <path>]] [import-ogs <bundle> --document <path> --at <timestamp> [--lockfile <path>]]"
+                "usage: looseleaf [check <bundle>] [write-registry <bundle> --at <timestamp>] [write-indexes <bundle>] [write-root-index <bundle>] [append-log <bundle> --date <date> --entry <text> [--layer <curated|daily>]] [staleness <bundle> --at <timestamp>] [promote <bundle> --claim <id> --to <path> [--reason <text>]] [stamp-generated <bundle> --path <path> --at <timestamp> [--by <actor>]] [stamp-verified <bundle> --path <path> --by <actor> --at <timestamp>] [write-report <bundle> --at <timestamp> --section <token> --entry <text>] [queue <bundle> --at <timestamp> [--changed <path>]...] [deprecate <bundle> --path <path> --superseded-by <path> --at <timestamp>] [import-osi <bundle> --document <path> --at <timestamp> [--lockfile <path>]] [import-ogs <bundle> --document <path> --at <timestamp> [--lockfile <path>]] [import-mem <bundle> --source <dir> --at <timestamp> [--lockfile <path>]]"
             );
             ExitCode::from(2)
         }
@@ -563,6 +567,71 @@ fn run_import_osi(args: &[OsString]) -> ExitCode {
         }
         Err(error) => {
             eprintln!("could not import the model, {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_import_mem(args: &[OsString]) -> ExitCode {
+    let shape_ok = (args.len() == 5 || args.len() == 7)
+        && args[1].to_str() == Some("--source")
+        && args[3].to_str() == Some("--at")
+        && (args.len() == 5 || args[5].to_str() == Some("--lockfile"));
+    if !shape_ok {
+        eprintln!(
+            "usage: looseleaf import-mem <bundle> --source <dir> --at <timestamp> [--lockfile <path>]"
+        );
+        return ExitCode::from(2);
+    }
+    let (Some(source), Some(at)) = (args[2].to_str(), args[4].to_str()) else {
+        eprintln!("the --source and --at values must be valid UTF-8");
+        return ExitCode::from(2);
+    };
+    let lockfile = if args.len() == 7 {
+        match std::fs::read(&args[6]) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                eprintln!("could not import the memory bundle, {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    match looseleaf_core::mem::import_mem(
+        Path::new(&args[0]),
+        Path::new(source),
+        source,
+        at,
+        lockfile.as_deref(),
+    ) {
+        Ok(imported) => {
+            let name = escape_line_field(&imported.name);
+            let path = escape_line_field(&imported.path);
+            match imported.outcome {
+                looseleaf_core::mem::MemOutcome::Imported => {
+                    println!("memory bundle imported, {name} into {path}");
+                }
+                looseleaf_core::mem::MemOutcome::AlreadyImported => {
+                    println!("memory bundle already imported, {name} in {path}");
+                }
+                looseleaf_core::mem::MemOutcome::Reimported {
+                    dropped_verified,
+                    dropped_stale_after,
+                } => {
+                    let drops = match (dropped_verified, dropped_stale_after) {
+                        (true, true) => ", dropped verified and stale_after",
+                        (true, false) => ", dropped verified",
+                        (false, true) => ", dropped stale_after",
+                        (false, false) => "",
+                    };
+                    println!("memory bundle re-imported, {name} into {path}{drops}");
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("could not import the memory bundle, {error}");
             ExitCode::FAILURE
         }
     }

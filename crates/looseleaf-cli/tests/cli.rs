@@ -504,6 +504,108 @@ fn import_osi_refusals_exit_one_and_usage_errors_exit_two() {
     let _ = fs::remove_file(&document);
 }
 
+/// The pinned Portable Memory bundle the import-mem test
+/// drives, an episode alone, its digests computed when the
+/// fixture was authored.
+const MEM_MANIFEST_JSON: &str = "{\"bundleDigest\":\"31681e63fd25e6377763118f5f959ce21f8bf5baf9acc4178cf88ecff772f9d3\",\"conformanceLevel\":\"L2\",\"counts\":{\"episode\":1},\"createdAt\":\"2026-12-01T22:57:08Z\",\"exportMode\":\"full\",\"files\":[{\"bytes\":159,\"path\":\"items/episode.jsonl\",\"sha256\":\"5984c4b7d4ec0a82313756c25c352435f48ae599a6ed986a41734b79417f83f9\"}],\"format\":\"1.2.0\",\"generator\":\"pin-fixture/1.0\",\"schemaVersion\":0}\n";
+const MEM_CHECKSUMS: &str =
+    "5984c4b7d4ec0a82313756c25c352435f48ae599a6ed986a41734b79417f83f9  items/episode.jsonl\n";
+const MEM_EPISODE_JSONL: &str = "{\"details\":\"Started learning Rust for a side project.\",\"eventTime\":\"2026-02-02T00:00:00Z\",\"id\":\"ep_one\",\"summary\":\"Started learning Rust for a side project.\"}\n";
+
+/// Write the pinned memory bundle under a directory named
+/// sample.mem and return that directory.
+fn mem_bundle(name: &str) -> PathBuf {
+    let base =
+        std::env::temp_dir().join(format!("looseleaf-cli-mem-{name}-{}", std::process::id()));
+    if base.exists() {
+        fs::remove_dir_all(&base).expect("clear the old bundle");
+    }
+    let source = base.join("sample.mem");
+    for (rel, content) in [
+        ("manifest.json", MEM_MANIFEST_JSON),
+        ("CHECKSUMS", MEM_CHECKSUMS),
+        ("items/episode.jsonl", MEM_EPISODE_JSONL),
+    ] {
+        let path = source.join(rel);
+        fs::create_dir_all(path.parent().expect("a parent stands")).expect("create the parents");
+        fs::write(&path, content).expect("write the bundle file");
+    }
+    source
+}
+
+#[test]
+fn import_mem_prints_its_pinned_lines() {
+    let dir = fixture_copy("import-mem");
+    let source = mem_bundle("pinned");
+    let source_arg = source.to_str().expect("the source path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-mem",
+            "--source",
+            source_arg,
+            "--at",
+            "2026-12-02T10:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "memory bundle imported, sample into curated/sample.md\n"
+    );
+    assert!(
+        dir.join("curated/sample.mem/manifest.json").exists(),
+        "the stored tree stands beside the concept"
+    );
+    let outcome = run(
+        &dir,
+        &[
+            "import-mem",
+            "--source",
+            source_arg,
+            "--at",
+            "2026-12-02T11:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 0, "stderr: {}", outcome.stderr);
+    assert_eq!(
+        outcome.stdout,
+        "memory bundle already imported, sample in curated/sample.md\n"
+    );
+    let outcome = run(&dir, &["import-mem", "--source", source_arg]);
+    assert_eq!(outcome.code, 2, "stderr: {}", outcome.stderr);
+    assert!(
+        outcome
+            .stderr
+            .contains("usage: looseleaf import-mem <bundle> --source <dir> --at <timestamp> [--lockfile <path>]"),
+        "stderr: {}",
+        outcome.stderr
+    );
+    let missing = std::env::temp_dir().join(format!(
+        "looseleaf-cli-mem-missing-{}/sample.mem",
+        std::process::id()
+    ));
+    let missing_arg = missing.to_str().expect("the source path is UTF-8");
+    let outcome = run(
+        &dir,
+        &[
+            "import-mem",
+            "--source",
+            missing_arg,
+            "--at",
+            "2026-12-02T10:00:00Z",
+        ],
+    );
+    assert_eq!(outcome.code, 1, "stdout: {}", outcome.stdout);
+    assert!(
+        outcome
+            .stderr
+            .contains("could not import the memory bundle,"),
+        "stderr: {}",
+        outcome.stderr
+    );
+}
+
 const OGS_DOC: &str = r#"{
   "schema": "https://neo4j.com/docs/ontology-graph-spec/1.0.0/schema.json",
   "version": "1",

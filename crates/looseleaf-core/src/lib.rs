@@ -32,6 +32,7 @@ pub mod claim;
 pub mod frontmatter;
 pub mod indexes;
 pub mod logs;
+pub mod mem;
 pub mod ogs;
 pub mod osi;
 pub mod pass;
