@@ -31,10 +31,10 @@ use std::path::Path;
 
 use crate::PROFILE_NAME;
 use crate::frontmatter::{self, Value};
-use crate::indexes::frontmatter_span;
 use crate::osi::{
-    LockfileAction, Node, NodeKind, backticked, check_name, child, entries_of, lockfile_rel,
-    parse_yaml, push_code, push_fence, push_labelled, push_text, slug_of, top_entry_key,
+    KEPT_STAMPS, LockfileAction, Node, NodeKind, backticked, check_name, child, entries_of,
+    lockfile_rel, parse_yaml, preserved_blocks, preserved_blocks_keeping, push_code, push_fence,
+    push_labelled, push_text, slug_of,
 };
 use crate::registry::escape_quoted;
 use crate::stamps::stamp_parts;
@@ -427,7 +427,7 @@ fn plan_model(
         return Ok(Plan::Reimport(ReimportPlan {
             dropped_verified: false,
             dropped_stale_after: false,
-            preserved: preserved_blocks_keeping(&text, fm, &["verified", "stale_after"]),
+            preserved: preserved_blocks_keeping(&text, fm, &KEPT_STAMPS, &MANAGED_KEYS),
             lockfile: LockfileAction::Write,
             rewrite_document: false,
         }));
@@ -601,7 +601,7 @@ fn plan_reimport(
     ReimportPlan {
         dropped_verified: fm.get("verified").is_some(),
         dropped_stale_after: fm.get("stale_after").is_some(),
-        preserved: preserved_blocks(text, fm),
+        preserved: preserved_blocks(text, fm, &MANAGED_KEYS),
         lockfile,
         rewrite_document: true,
     }
@@ -624,60 +624,6 @@ const MANAGED_KEYS: [&str; 12] = [
     "x-looseleaf-ogs-source",
     "x-looseleaf-ogs-lockfile",
 ];
-
-/// Collect the standing frontmatter blocks whose top-level key the
-/// import does not manage, raw and in standing order. The span the
-/// frontmatter reader returns first is the frontmatter itself,
-/// markers included; the body after it is never scanned.
-fn preserved_blocks(text: &str, frontmatter: &frontmatter::Frontmatter) -> Vec<String> {
-    preserved_blocks_keeping(text, frontmatter, &[])
-}
-
-/// The preserved blocks with named managed keys carried over too,
-/// for the provenance-only re-import, which keeps the standing
-/// `verified` and `stale_after` blocks because the model's content
-/// has not materially changed.
-fn preserved_blocks_keeping(
-    text: &str,
-    frontmatter: &frontmatter::Frontmatter,
-    keep: &[&str],
-) -> Vec<String> {
-    let wanted: Vec<&str> = frontmatter
-        .entries()
-        .iter()
-        .map(|(key, _)| key.as_str())
-        .filter(|key| !MANAGED_KEYS.contains(key) || keep.contains(key))
-        .collect();
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-    let Some((span, _)) = frontmatter_span(text) else {
-        return Vec::new();
-    };
-    let mut blocks: Vec<String> = Vec::new();
-    let mut current: Option<(String, Vec<String>)> = None;
-    for line in span.lines().skip(1) {
-        if line.trim_end() == "---" {
-            break;
-        }
-        if let Some(key) = top_entry_key(line) {
-            if let Some((done_key, block)) = current.take()
-                && wanted.contains(&done_key.as_str())
-            {
-                blocks.push(block.join("\n"));
-            }
-            current = Some((key, vec![line.to_owned()]));
-        } else if let Some((_, block)) = &mut current {
-            block.push(line.to_owned());
-        }
-    }
-    if let Some((done_key, block)) = current.take()
-        && wanted.contains(&done_key.as_str())
-    {
-        blocks.push(block.join("\n"));
-    }
-    blocks
-}
 
 /// Derive a model's concept and stored copy paths from its id:
 /// the slug under `curated/`, the concept at the slug and the

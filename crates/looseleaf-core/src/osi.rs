@@ -562,7 +562,7 @@ fn plan_model(
         return Ok(Plan::Reimport {
             dropped_verified: false,
             dropped_stale_after: false,
-            preserved: preserved_blocks_keeping(&text, frontmatter, &["verified", "stale_after"]),
+            preserved: preserved_blocks_keeping(&text, frontmatter, &KEPT_STAMPS, &MANAGED_KEYS),
             lockfile: LockfileAction::Write,
             rewrite_document: false,
         });
@@ -723,7 +723,7 @@ fn plan_reimport(
     Ok(Plan::Reimport {
         dropped_verified: frontmatter.get("verified").is_some(),
         dropped_stale_after: frontmatter.get("stale_after").is_some(),
-        preserved: preserved_blocks(text, frontmatter),
+        preserved: preserved_blocks(text, frontmatter, &MANAGED_KEYS),
         lockfile,
         rewrite_document: true,
     })
@@ -817,23 +817,39 @@ const MANAGED_KEYS: [&str; 13] = [
     "x-looseleaf-osi-lockfile",
 ];
 
+/// The managed stamp blocks a provenance-only re-import keeps,
+/// the standing `verified` and `stale_after` blocks, named once
+/// for the whole importer family.
+pub(crate) const KEPT_STAMPS: [&str; 2] = ["verified", "stale_after"];
+
 /// The raw frontmatter blocks of the standing concept's unknown
 /// keys, in their standing order, carried byte for byte into the
-/// rewritten concept's frontmatter.
-fn preserved_blocks(text: &str, frontmatter: &Frontmatter) -> Vec<String> {
-    preserved_blocks_keeping(text, frontmatter, &[])
+/// rewritten concept's frontmatter. The managed keys are the
+/// calling importer's own, passed in because each importer in
+/// the family manages a different set.
+pub(crate) fn preserved_blocks(
+    text: &str,
+    frontmatter: &Frontmatter,
+    managed: &[&str],
+) -> Vec<String> {
+    preserved_blocks_keeping(text, frontmatter, &[], managed)
 }
 
 /// The preserved blocks with named managed keys carried over too,
 /// for the provenance-only re-import, which keeps the standing
 /// `verified` and `stale_after` blocks because the model's content
 /// has not materially changed.
-fn preserved_blocks_keeping(text: &str, frontmatter: &Frontmatter, keep: &[&str]) -> Vec<String> {
+pub(crate) fn preserved_blocks_keeping(
+    text: &str,
+    frontmatter: &Frontmatter,
+    keep: &[&str],
+    managed: &[&str],
+) -> Vec<String> {
     let wanted: Vec<&str> = frontmatter
         .entries()
         .iter()
         .map(|(key, _)| key.as_str())
-        .filter(|key| !MANAGED_KEYS.contains(key) || keep.contains(key))
+        .filter(|key| !managed.contains(key) || keep.contains(key))
         .collect();
     if wanted.is_empty() {
         return Vec::new();
