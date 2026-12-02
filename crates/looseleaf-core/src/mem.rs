@@ -46,11 +46,10 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use crate::frontmatter::{Frontmatter, Value, parse_document};
-use crate::indexes::frontmatter_span;
 use crate::ogs::parse_json;
 use crate::osi::{
-    LockfileAction, Node, NodeKind, backticked, check_name, child, entries_of, lockfile_rel,
-    push_labelled, push_text, slug_of, top_entry_key,
+    KEPT_STAMPS, LockfileAction, Node, NodeKind, backticked, check_name, child, entries_of,
+    lockfile_rel, preserved_blocks, preserved_blocks_keeping, push_labelled, push_text, slug_of,
 };
 use crate::registry::escape_quoted;
 use crate::stamps::stamp_parts;
@@ -2240,55 +2239,6 @@ const MANAGED_KEYS: [&str; 12] = [
     "x-looseleaf-mem-lockfile",
 ];
 
-/// The raw frontmatter blocks of the standing concept's
-/// unknown keys, in their standing order, carried byte for
-/// byte into the rewritten concept's frontmatter.
-fn preserved_blocks(text: &str, frontmatter: &Frontmatter) -> Vec<String> {
-    preserved_blocks_keeping(text, frontmatter, &[])
-}
-
-/// The preserved blocks with named managed keys carried over
-/// too, for the provenance-only re-import, which keeps the
-/// standing `verified` and `stale_after` blocks because the
-/// bundle's content has not materially changed.
-fn preserved_blocks_keeping(text: &str, frontmatter: &Frontmatter, keep: &[&str]) -> Vec<String> {
-    let wanted: Vec<&str> = frontmatter
-        .entries()
-        .iter()
-        .map(|(key, _)| key.as_str())
-        .filter(|key| !MANAGED_KEYS.contains(key) || keep.contains(key))
-        .collect();
-    if wanted.is_empty() {
-        return Vec::new();
-    }
-    let Some((span, _)) = frontmatter_span(text) else {
-        return Vec::new();
-    };
-    let mut blocks: Vec<String> = Vec::new();
-    let mut current: Option<(String, Vec<String>)> = None;
-    for line in span.lines().skip(1) {
-        if line.trim_end() == "---" {
-            break;
-        }
-        if let Some(key) = top_entry_key(line) {
-            if let Some((done_key, block)) = current.take()
-                && wanted.contains(&done_key.as_str())
-            {
-                blocks.push(block.join("\n"));
-            }
-            current = Some((key, vec![line.to_owned()]));
-        } else if let Some((_, block)) = &mut current {
-            block.push(line.to_owned());
-        }
-    }
-    if let Some((done_key, block)) = current.take()
-        && wanted.contains(&done_key.as_str())
-    {
-        blocks.push(block.join("\n"));
-    }
-    blocks
-}
-
 /// Whether the standing concept's `sources` name the derived
 /// stored tree, the test that separates this import's own
 /// concept from an import of the same bundle made from a
@@ -2651,7 +2601,7 @@ fn plan_import(
         return Ok(Plan::Reimport {
             dropped_verified: false,
             dropped_stale_after: false,
-            preserved: preserved_blocks_keeping(&text, frontmatter, &["verified", "stale_after"]),
+            preserved: preserved_blocks_keeping(&text, frontmatter, &KEPT_STAMPS, &MANAGED_KEYS),
             lockfile: LockfileAction::Write,
             rewrite_tree: false,
             removals: Vec::new(),
@@ -2674,7 +2624,7 @@ fn plan_import(
     Ok(Plan::Reimport {
         dropped_verified: frontmatter.get("verified").is_some(),
         dropped_stale_after: frontmatter.get("stale_after").is_some(),
-        preserved: preserved_blocks(&text, frontmatter),
+        preserved: preserved_blocks(&text, frontmatter, &MANAGED_KEYS),
         lockfile: action,
         rewrite_tree: true,
         removals,
