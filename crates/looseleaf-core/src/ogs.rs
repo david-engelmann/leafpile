@@ -779,7 +779,7 @@ fn dispatch_schema(entries: &[(String, Node)], syntax: Syntax) -> Result<(), Str
 const MAX_JSON_DEPTH: usize = 128;
 
 /// Parse a JSON document into a Node tree.
-fn parse_json(text: &str) -> Result<Node, String> {
+pub(crate) fn parse_json(text: &str) -> Result<Node, String> {
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         text,
