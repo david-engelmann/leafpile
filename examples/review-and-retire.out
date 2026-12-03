@@ -1,0 +1,30 @@
+== 1. The owner gives the standup topic a review date of 2026-11-15
+type: Topic
+title: "Standup notes"
+description: "Notes on how the standup runs."
+stale_after: 2026-11-15
+checked 22 files, 0 errors, 0 warnings
+exit 0
+
+== 2. Before the review date nothing is stale
+0 stale concepts at 2026-11-10T00:00:00Z
+
+== 3. After it, the topic is reported stale and never verified
+stale topics/standup-notes.md stale_after 2026-11-15 verified never
+1 stale concepts at 2026-12-01T00:00:00Z
+
+== 4. A person verifies it. The stamp is recorded, and staleness still reads the review date
+verification stamped, topics/standup-notes.md
+stale topics/standup-notes.md stale_after 2026-11-15 verified 2026-12-01T00:00:00Z
+1 stale concepts at 2026-12-01T00:00:00Z
+
+== 5. The owner retires the topic in favour of the curated standing facts
+concept deprecated, topics/standup-notes.md
+status: deprecated
+superseded_by: curated/standing-facts.md
+checked 22 files, 0 errors, 0 warnings
+exit 0
+
+== 6. The file is still there and still readable. Nothing was deleted
+index.md
+standup-notes.md

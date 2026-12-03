@@ -1,0 +1,53 @@
+== 1. The memory is a folder of plain Markdown files
+bank
+claims.md
+curated
+daily
+directives
+groups
+index.md
+log.md
+people
+synthesis
+topics
+
+== 2. Check the bundle against the profile
+checked 22 files, 0 errors, 0 warnings
+exit 0
+
+== 3. The user changes their mind, so the agent appends a new daily log
+==    whose claim supersedes the old one. Nothing earlier is edited.
+- [update|high] The user now prefers coffee over tea.
+  - claim: 44444444444444444444444444444444
+  - quote: "switched to coffee this week"
+  - sources: message:m-4
+  - supersedes: 22222222222222222222222222222222
+
+== 4. Check again. The registry no longer matches the logs
+ERROR REGISTRY_STALE claims.md: claim 44444444444444444444444444444444 is missing from the registry
+ERROR REGISTRY_WITHHELD claims.md: superseded claim 22222222222222222222222222222222 is not presented as withheld with its replacement 44444444444444444444444444444444 on one line
+checked 23 files, 2 errors, 0 warnings
+exit 1
+
+== 5. Rebuild the daily index and the claim registry
+index regenerated, daily/index.md
+registry regenerated
+- 11111111111111111111111111111111 withheld, superseded by 33333333333333333333333333333333 on 2026-11-02. Reason, the standup time changed.
+- 22222222222222222222222222222222 withheld, superseded by 44444444444444444444444444444444 on 2026-11-03.
+- 33333333333333333333333333333333 current.
+- 44444444444444444444444444444444 current.
+
+== 6. Promote the correction into curated memory with its reason
+claim promoted, 44444444444444444444444444444444 into curated/standing-facts.md
+registry regenerated
+- 11111111111111111111111111111111 withheld, superseded by 33333333333333333333333333333333 on 2026-11-02. Reason, the standup time changed.
+- 22222222222222222222222222222222 withheld, superseded by 44444444444444444444444444444444 on 2026-11-03. Reason, the user switched to coffee.
+- 33333333333333333333333333333333 current.
+- 44444444444444444444444444444444 current.
+checked 23 files, 0 errors, 0 warnings
+exit 0
+
+== 7. A hand edit to the promoted copy is caught
+ERROR CLAIM_PROMOTION_DRIFT curated/standing-facts.md: promoted claim 44444444444444444444444444444444 differs from its daily original in its text, and a changed copy is a new claim, not a promotion
+checked 23 files, 1 errors, 0 warnings
+exit 1
