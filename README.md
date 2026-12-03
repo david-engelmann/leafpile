@@ -82,6 +82,7 @@ These neighbours also work on agent memory or on Open Knowledge Format bundles.
 ## Documentation
 
 - [docs/README.md](docs/README.md) is the index of everything below.
+- [docs/WHY-LOOSELEAF.md](docs/WHY-LOOSELEAF.md) sets out the problem, the mechanism and measured results with the commands that reproduce them.
 - [docs/PROFILE.md](docs/PROFILE.md) is the normative profile of OKF v0.3 that the checker enforces.
 - [skills/looseleaf-synthesis/SKILL.md](skills/looseleaf-synthesis/SKILL.md) is the synthesis contract a host agent follows.
 - [examples/README.md](examples/README.md) lists the runnable examples.

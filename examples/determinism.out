@@ -1,0 +1,38 @@
+== Delete the claim registry and the eight layer indexes in first, then rebuild them
+registry regenerated
+index regenerated, curated/index.md
+index regenerated, people/index.md
+index regenerated, groups/index.md
+index regenerated, topics/index.md
+index regenerated, daily/index.md
+index regenerated, bank/index.md
+index regenerated, synthesis/index.md
+index regenerated, directives/index.md
+root index already current
+
+== Delete the claim registry and the eight layer indexes in second, then rebuild them
+registry regenerated
+index regenerated, curated/index.md
+index regenerated, people/index.md
+index regenerated, groups/index.md
+index regenerated, topics/index.md
+index regenerated, daily/index.md
+index regenerated, bank/index.md
+index regenerated, synthesis/index.md
+index regenerated, directives/index.md
+root index already current
+
+== Compare the two runs, file by file
+first and second are byte identical
+
+== Compare a run with the committed fixture
+the regenerated bundle matches the committed fixture byte for byte
+
+== Checksums of the claim registry
+committed 4098860195 435
+first 4098860195 435
+second 4098860195 435
+
+== Check the rebuilt bundle
+checked 22 files, 0 errors, 0 warnings
+exit 0
